@@ -1,0 +1,8 @@
+stock_management.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.env
+.streamlit/secrets.toml
