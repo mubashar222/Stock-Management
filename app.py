@@ -1,5 +1,6 @@
 
 import sqlite3
+import os
 from pathlib import Path
 import inventory_core as inv
 import hashlib
@@ -937,6 +938,64 @@ def init_db():
     if "expense_head" not in petty_cash_columns:
         cur.execute("ALTER TABLE petty_cash ADD COLUMN expense_head TEXT")
 
+    # Product loan ledger: products lent to customers / borrowed from suppliers, and returns.
+    # Every entry also posts a stock movement (OUT when we give, IN when we receive).
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS product_loans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        loan_date TEXT NOT NULL,
+        party_type TEXT NOT NULL,
+        party_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        entry_type TEXT NOT NULL,
+        quantity REAL NOT NULL,
+        unit TEXT,
+        reference_no TEXT,
+        remarks TEXT,
+        created_by TEXT
+    )
+    """)
+    cur.execute("PRAGMA table_info(product_loans)")
+    _pl_cols = [r[1] for r in cur.fetchall()]
+    for _col, _ddl in (("warehouse_id", "INTEGER"), ("variant_id", "INTEGER"), ("lot_id", "INTEGER"),
+                       ("lot_number", "TEXT"), ("stock_ref", "TEXT")):
+        if _col not in _pl_cols:
+            cur.execute(f"ALTER TABLE product_loans ADD COLUMN {_col} {_ddl}")
+    # Entry types: GIVEN (we gave loan, stock out), RECEIVED (we received loan, stock in),
+    # RETURN_IN (they returned what we gave, stock in), RETURN_OUT (we returned what we received, stock out).
+    cur.execute("UPDATE product_loans SET entry_type='GIVEN' WHERE entry_type='LOAN' AND party_type='CUSTOMER'")
+    cur.execute("UPDATE product_loans SET entry_type='RETURN_IN' WHERE entry_type='RETURN' AND party_type='CUSTOMER'")
+    cur.execute("UPDATE product_loans SET entry_type='RECEIVED' WHERE entry_type='LOAN' AND party_type='SUPPLIER'")
+    cur.execute("UPDATE product_loans SET entry_type='RETURN_OUT' WHERE entry_type='RETURN' AND party_type='SUPPLIER'")
+
+    # Loan requests: a Warehouse User cannot post a loan entry directly. The entry is stored here as
+    # PENDING (stock untouched) and only an Admin approval posts the stock movement + loan ledger row.
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS loan_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        loan_date TEXT NOT NULL,
+        party_type TEXT NOT NULL,
+        party_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        entry_type TEXT NOT NULL,
+        entry_label TEXT,
+        quantity REAL NOT NULL,
+        unit TEXT,
+        warehouse_id INTEGER NOT NULL,
+        variant_id INTEGER,
+        lot_id INTEGER,
+        lot_number TEXT,
+        note TEXT,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        requested_by TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        reviewed_by TEXT,
+        reviewed_at TEXT,
+        review_notes TEXT,
+        reference_no TEXT
+    )
+    """)
+
     # Upgrade older product databases.
     cur.execute("PRAGMA table_info(products)")
     product_columns = [r[1] for r in cur.fetchall()]
@@ -990,6 +1049,30 @@ def query(sql, params=(), fetch=True):
     df = pd.read_sql_query(sql, c, params=params) if fetch else None
     c.close()
     return df
+
+def _db_stamp():
+    """Changes whenever the database file is written (by this app or by inventory_core)."""
+    stamp = []
+    for suffix in ("", "-wal"):
+        try:
+            s = os.stat(DB + suffix)
+            stamp.append((s.st_mtime_ns, s.st_size))
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
+
+@st.cache_data(show_spinner=False, max_entries=300)
+def _cached_query(sql, params, stamp):
+    c = conn()
+    try:
+        return pd.read_sql_query(sql, c, params=params)
+    finally:
+        c.close()
+
+def cquery(sql, params=()):
+    """Read-only query that is reused between reruns until the database file changes.
+    Makes filter changes on the dashboard instant; results are always fresh after any write."""
+    return _cached_query(sql, tuple(params), _db_stamp())
 
 def execute(sql, params=()):
     c = conn()
@@ -1150,7 +1233,7 @@ def lot_stock(warehouse_id=None):
     """Stock per Warehouse -> Product -> Variant -> Lot (zero-stock lots included)."""
     wid = _scope_wid(warehouse_id)
     where = " AND w.id=?" if wid is not None else ""
-    df = query(f"""
+    df = cquery(f"""
         SELECT w.id warehouse_id, w.name warehouse, p.id product_id, p.name product, p.sku,
                p.product_type type, p.unit, p.min_stock, p.unit_cost,
                v.id variant_id, v.variant_code variant, l.id lot_id, l.lot_number lot,
@@ -1192,7 +1275,7 @@ def product_wh_stock(warehouse_id=None):
     """Product-level stock per warehouse for assigned products (drives low/out alerts)."""
     wid = _scope_wid(warehouse_id)
     where = " AND w.id=?" if wid is not None else ""
-    df = query(f"""
+    df = cquery(f"""
         SELECT w.id warehouse_id, w.name warehouse, p.id product_id, p.name product, p.sku,
                p.product_type type, p.unit, p.min_stock, p.unit_cost,
                COALESCE((SELECT SUM(CASE WHEN t.tx_type='IN' THEN t.quantity
@@ -1256,7 +1339,7 @@ def movement_rows(date_from=None, date_to=None, warehouse_id=None, product_id=No
     """
     if limit:
         sql += " LIMIT ?"; params.append(int(limit))
-    df = query(sql, params)
+    df = cquery(sql, params)
     df["Quantity"] = pd.to_numeric(df["Quantity"], errors="coerce").fillna(0.0)
     return df
 
@@ -1329,6 +1412,160 @@ def new_reference(prefix):
     return ref
 
 
+# ---------- Loan approval workflow ----------
+LOAN_ENTRY_LABEL = {
+    "GIVEN": "Loan given (stock out)", "RECEIVED": "Loan received (stock in)",
+    "RETURN_IN": "Returned to us (stock in)", "RETURN_OUT": "Returned by us (stock out)",
+}
+
+def _nn(v):
+    """Pandas/NumPy missing value -> None."""
+    try:
+        return None if pd.isna(v) else v
+    except (TypeError, ValueError):
+        return v
+
+def loan_balance(party_type, party_id, product_id):
+    """(still due from party, still payable to party) for one party + product, across warehouses."""
+    r = query("""
+        SELECT COALESCE(SUM(CASE WHEN entry_type='GIVEN' THEN quantity END),0) given,
+               COALESCE(SUM(CASE WHEN entry_type='RETURN_IN' THEN quantity END),0) ret_in,
+               COALESCE(SUM(CASE WHEN entry_type='RECEIVED' THEN quantity END),0) received,
+               COALESCE(SUM(CASE WHEN entry_type='RETURN_OUT' THEN quantity END),0) ret_out
+        FROM product_loans WHERE party_type=? AND party_id=? AND product_id=?
+    """, (party_type, int(party_id), int(product_id))).iloc[0]
+    return float(r["given"] - r["ret_in"]), float(r["received"] - r["ret_out"])
+
+def post_loan_entry(rec, created_by, actor):
+    """Validate and post one loan entry: stock movement + loan ledger row. Returns (reference, IN/OUT).
+    Used directly for Admin entries and when an Admin approves a Warehouse User's request."""
+    etype = str(rec["entry_type"])
+    kind = "OUT" if etype in ("GIVEN", "RETURN_OUT") else "IN"
+    qty = float(rec["quantity"])
+    wid, pid = int(rec["warehouse_id"]), int(rec["product_id"])
+    vid = _nn(rec.get("variant_id")); vid = int(vid) if vid is not None else None
+    lid = _nn(rec.get("lot_id")); lid = int(lid) if lid is not None else None
+    lot_no = _nn(rec.get("lot_number"))
+    party_type, party_id = str(rec["party_type"]), int(rec["party_id"])
+
+    if kind == "OUT":
+        if lid is None:
+            raise ValueError("No lot selected for a stock-out entry.")
+        avail = inv.lot_balance(DB, lid)
+        if qty > avail:
+            raise ValueError(f"Not enough stock in the lot. Available: {avail:g}, requested: {qty:g}. Negative stock is not allowed.")
+    due, payable = loan_balance(party_type, party_id, pid)
+    if etype == "RETURN_IN" and qty > due + 0.004:
+        raise ValueError(f"Return quantity ({qty:,.0f}) is more than the loan given and still due ({due:,.0f}).")
+    if etype == "RETURN_OUT" and qty > payable + 0.004:
+        raise ValueError(f"Return quantity ({qty:,.0f}) is more than the loan received and still payable ({payable:,.0f}).")
+
+    tbl = "customers" if party_type == "CUSTOMER" else "suppliers"
+    pn = query(f"SELECT name FROM {tbl} WHERE id=?", (party_id,))
+    party_name = str(pn["name"].iloc[0]) if not pn.empty else "(deleted)"
+    note = str(_nn(rec.get("note")) or "").strip()
+    label = str(_nn(rec.get("entry_label")) or LOAN_ENTRY_LABEL.get(etype, etype))
+    unit = str(_nn(rec.get("unit")) or "")
+
+    ref_no = new_reference("LO" if kind == "OUT" else "LI")
+    inv.movement(DB, warehouse_id=wid, product_id=pid, variant_id=vid, lot_number=lot_no, lot_id=lid,
+                 kind=kind, quantity=qty, unit=unit, party=party_name, reference=ref_no,
+                 remarks=f"Product loan: {label}" + (f" | {note}" if note else ""),
+                 day=str(rec["loan_date"]), actor=actor)
+    lot_row = query("SELECT id FROM inventory_lots WHERE warehouse_id=? AND product_id=? AND variant_id=? AND lot_number=?",
+                    (wid, pid, vid, lot_no))
+    lot_id_final = int(lot_row["id"].iloc[0]) if not lot_row.empty else lid
+    execute("""INSERT INTO product_loans(loan_date,party_type,party_id,product_id,entry_type,quantity,unit,
+                                         reference_no,remarks,created_by,warehouse_id,variant_id,lot_id,lot_number,stock_ref)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (str(rec["loan_date"]), party_type, party_id, pid, etype, qty, unit,
+             ref_no, note, created_by, wid, vid, lot_id_final, lot_no, ref_no))
+    return ref_no, kind
+
+def submit_loan_request(rec, requested_by):
+    """Store a Warehouse User's loan entry as PENDING. Stock is NOT changed."""
+    c = conn()
+    cur = c.cursor()
+    cur.execute("""INSERT INTO loan_requests(loan_date,party_type,party_id,product_id,entry_type,entry_label,quantity,unit,
+                                             warehouse_id,variant_id,lot_id,lot_number,note,status,requested_by,requested_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,datetime('now','localtime'))""",
+                (rec["loan_date"], rec["party_type"], int(rec["party_id"]), int(rec["product_id"]), rec["entry_type"],
+                 rec.get("entry_label"), float(rec["quantity"]), rec.get("unit"), int(rec["warehouse_id"]),
+                 None if rec.get("variant_id") is None else int(rec["variant_id"]),
+                 None if rec.get("lot_id") is None else int(rec["lot_id"]),
+                 rec.get("lot_number"), rec.get("note"), requested_by))
+    c.commit()
+    rid = cur.lastrowid
+    c.close()
+    return rid
+
+def approve_loan_request(request_id, admin_name):
+    df = query("SELECT * FROM loan_requests WHERE id=?", (int(request_id),))
+    if df.empty:
+        raise ValueError("Request not found.")
+    rec = df.iloc[0].to_dict()
+    if rec["status"] != "PENDING":
+        raise ValueError(f"This request is already {str(rec['status']).lower()}.")
+    ref_no, kind = post_loan_entry(rec, created_by=str(rec["requested_by"]), actor=admin_name)
+    execute("""UPDATE loan_requests SET status='APPROVED', reviewed_by=?, reviewed_at=datetime('now','localtime'),
+               reference_no=? WHERE id=?""", (admin_name, ref_no, int(request_id)))
+    log_action("Loan Request Approved", f"#{request_id} by {rec['requested_by']} | {rec['entry_type']} x {float(rec['quantity']):,.0f} | {ref_no}")
+    return ref_no, kind
+
+def reject_loan_request(request_id, admin_name, reason):
+    df = query("SELECT status, requested_by FROM loan_requests WHERE id=?", (int(request_id),))
+    if df.empty:
+        raise ValueError("Request not found.")
+    if df["status"].iloc[0] != "PENDING":
+        raise ValueError(f"This request is already {str(df['status'].iloc[0]).lower()}.")
+    execute("""UPDATE loan_requests SET status='REJECTED', reviewed_by=?, reviewed_at=datetime('now','localtime'),
+               review_notes=? WHERE id=?""", (admin_name, reason.strip(), int(request_id)))
+    log_action("Loan Request Rejected", f"#{request_id} by {df['requested_by'].iloc[0]} | {reason.strip()}")
+
+def pending_loan_count(warehouse_id=None):
+    return int(query("SELECT COUNT(*) n FROM loan_requests WHERE status='PENDING' AND (? IS NULL OR warehouse_id=?)",
+                     (warehouse_id, warehouse_id)).iloc[0, 0])
+
+def loan_request_rows(party_type=None, warehouse_id=None, status=None):
+    return query("""
+        SELECT r.id ID, r.loan_date Date, COALESCE(c.name, s.name, '(deleted)') Party,
+               COALESCE(pr.name,'(deleted)') Product, COALESCE(w.name,'') Warehouse,
+               COALESCE(v.variant_code,'') Variant, COALESCE(r.lot_number,'') Lot,
+               CASE r.entry_type WHEN 'GIVEN' THEN 'Loan given (stock out)'
+                    WHEN 'RECEIVED' THEN 'Loan received (stock in)'
+                    WHEN 'RETURN_IN' THEN 'Returned to us (stock in)'
+                    WHEN 'RETURN_OUT' THEN 'Returned by us (stock out)' ELSE r.entry_type END Entry,
+               r.quantity Quantity, COALESCE(r.unit,'') Unit, r.status Status,
+               r.requested_by Requested_By, r.requested_at Requested_At,
+               COALESCE(r.reviewed_by,'') Reviewed_By, COALESCE(r.reviewed_at,'') Reviewed_At,
+               COALESCE(r.review_notes,'') Review_Notes, COALESCE(r.reference_no,'') Reference,
+               COALESCE(r.note,'') Remarks
+        FROM loan_requests r
+        LEFT JOIN customers c ON r.party_type='CUSTOMER' AND c.id=r.party_id
+        LEFT JOIN suppliers s ON r.party_type='SUPPLIER' AND s.id=r.party_id
+        LEFT JOIN products pr ON pr.id=r.product_id
+        LEFT JOIN warehouses w ON w.id=r.warehouse_id
+        LEFT JOIN product_variants v ON v.id=r.variant_id
+        WHERE (? IS NULL OR r.party_type=?) AND (? IS NULL OR r.warehouse_id=?) AND (? IS NULL OR r.status=?)
+        ORDER BY CASE r.status WHEN 'PENDING' THEN 0 ELSE 1 END, r.id DESC
+    """, (party_type, party_type, warehouse_id, warehouse_id, status, status))
+
+
+def calc_wavg_rate(db, product_id, in_qty, in_rate):
+    """Moving weighted-average unit value of a product after receiving `in_qty` at `in_rate`.
+    Stock value = quantity on hand x this rate, so receipts at different prices stay correct.
+    `db` is an open sqlite3 connection (call BEFORE the receipt is posted)."""
+    row = db.execute("""SELECT COALESCE(SUM(CASE WHEN tx_type='IN' THEN quantity
+                                                 WHEN tx_type='OUT' THEN -quantity ELSE 0 END),0)
+                        FROM stock_transactions WHERE product_id=?""", (int(product_id),)).fetchone()
+    old_qty = float(row[0] or 0)
+    r2 = db.execute("SELECT COALESCE(unit_cost,0) FROM products WHERE id=?", (int(product_id),)).fetchone()
+    old_rate = float(r2[0] or 0) if r2 else 0.0
+    if old_qty <= 0 or old_rate <= 0:
+        return round(float(in_rate), 4)
+    return round((old_qty * old_rate + float(in_qty) * float(in_rate)) / (old_qty + float(in_qty)), 4)
+
+
 def _fmt_cell(v):
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return ""
@@ -1385,18 +1622,20 @@ def stock_in_template_bytes():
     ws.title = "Stock Import"
     cols = [
         "Warehouse", "Product_Name", "Product_SKU", "Product_Type", "Unit",
-        "Variant", "Lot_Number", "Quantity", "Date", "Minimum_Stock",
-        "Supplier", "Remarks"
+        "Variant", "Lot_Number", "Quantity", "Rate_Per_Unit", "Date", "Minimum_Stock",
+        "Supplier", "Remarks", "Total_Value"
     ]
     ws.append(cols)
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="4F3068")
         cell.alignment = Alignment(horizontal="center")
+    ws["I1"].fill = PatternFill("solid", fgColor="0E8A8C")    # rate: you fill this
+    ws["N1"].fill = PatternFill("solid", fgColor="667085")    # total value: automatic
     ws.freeze_panes = "A2"
-    ws.auto_filter.ref = "A1:L1"
-    widths = [22, 24, 18, 16, 12, 14, 18, 14, 14, 16, 24, 30]
-    for letter, width in zip("ABCDEFGHIJKL", widths):
+    ws.auto_filter.ref = "A1:N1"
+    widths = [22, 24, 18, 16, 12, 14, 18, 14, 18, 14, 16, 24, 30, 18]
+    for letter, width in zip("ABCDEFGHIJKLMN", widths):
         ws.column_dimensions[letter].width = width
 
     lists = wb.create_sheet("Lists")
@@ -1436,11 +1675,19 @@ def stock_in_template_bytes():
     date_dv = DataValidation(type="date", operator="greaterThan", formula1="DATE(2000,1,1)",
                              allow_blank=True, showErrorMessage=True, errorTitle="Invalid date",
                              error="Enter a valid date.")
+    rate_dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0",
+                             allow_blank=True, showErrorMessage=True, errorTitle="Invalid rate",
+                             error="Rate per unit must be zero or greater (PKR per KG / PCS / BOX ...).")
     ws.add_data_validation(qty_dv); qty_dv.add("H2:H1000")
-    ws.add_data_validation(date_dv); date_dv.add("I2:I1000")
-    ws.add_data_validation(min_dv); min_dv.add("J2:J1000")
+    ws.add_data_validation(rate_dv); rate_dv.add("I2:I1000")
+    ws.add_data_validation(date_dv); date_dv.add("J2:J1000")
+    ws.add_data_validation(min_dv); min_dv.add("K2:K1000")
     for r in range(2, 1001):
-        ws.cell(row=r, column=9).number_format = "yyyy-mm-dd"
+        ws.cell(row=r, column=9).number_format = "#,##0.00"
+        ws.cell(row=r, column=10).number_format = "yyyy-mm-dd"
+        tv = ws.cell(row=r, column=14, value=f'=IF(AND(ISNUMBER(H{r}),ISNUMBER(I{r})),H{r}*I{r},"")')
+        tv.number_format = "#,##0"
+        tv.font = Font(bold=True, color="667085")
 
     guide = wb.create_sheet("Instructions")
     instructions = [
@@ -1451,6 +1698,10 @@ def stock_in_template_bytes():
         "Supplier is free text. If the supplier is new, the app will create the supplier automatically.",
         "Warehouse must already exist in the app. Warehouse names can be selected from the dropdown.",
         "Product_Type must be IMPORT, TOOLING or LOCAL. Unit must be PCS, KG, BOX, SET, METER or OTHER.",
+        "Rate_Per_Unit = purchase price of ONE unit in PKR. If Unit is KG enter the price per KG, if PCS the price per piece, and so on.",
+        "Total_Value (last column) is calculated automatically as Quantity x Rate_Per_Unit. Do not type in it.",
+        "Rate_Per_Unit is optional. Leave it blank (or 0) to keep the product's current rate; stock is then valued at that rate.",
+        "When a rate is given, the product's rate becomes the weighted average of the stock already on hand and this receipt.",
         "Date is optional; blank date defaults to today's date. Minimum_Stock is required and is a product-level value.",
         "Use the same Minimum_Stock for every row with the same Product_SKU.",
         "Import adds the listed quantities to stock. Do not upload the same file twice.",
@@ -1681,6 +1932,19 @@ def validate_stock_in_df(df, scope_wid=None, is_admin=True):
             except Exception:
                 problems.append(("Minimum_Stock", "Minimum stock is not a valid number."))
 
+            rate = None
+            raw_rate = str(r.get("Rate_Per_Unit", "")).strip().replace(",", "")
+            if raw_rate:
+                try:
+                    rate = float(raw_rate)
+                    if not (0 <= rate < 1e12):
+                        problems.append(("Rate_Per_Unit", "Rate must be zero or greater."))
+                        rate = None
+                    elif rate == 0:
+                        rate = None          # 0 = no rate given; keep the product's current rate
+                except Exception:
+                    problems.append(("Rate_Per_Unit", "Rate is not a valid number."))
+
             raw_day = str(r["Date"]).strip()
             day = date.today().isoformat() if not raw_day else raw_day[:10]
             try:
@@ -1766,7 +2030,7 @@ def validate_stock_in_df(df, scope_wid=None, is_admin=True):
                 "row": rn, "wid": wid, "pid": pid, "vid": vid,
                 "name": name, "sku": sku, "ptype": ptype, "unit": unit,
                 "variant": variant, "lot": lot, "qty": qty,
-                "min_stock": minimum_stock, "supplier": supplier,
+                "min_stock": minimum_stock, "supplier": supplier, "rate": rate,
                 "day": day, "remarks": remarks
             })
     finally:
@@ -2186,6 +2450,7 @@ KPI_STRIP_TEMPLATE = r"""<!doctype html>
 <div class="grid" id="grid"></div>
 <script>
   const DATA = __DATA__;
+  const COLS = __COLS__;
   const ICONS = {
     layers:'<path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
     tag:'<path d="M4 9h16"/><path d="M4 15h16"/><path d="M10 3 8 21"/><path d="M16 3l-2 18"/>',
@@ -2211,6 +2476,11 @@ KPI_STRIP_TEMPLATE = r"""<!doctype html>
   }
 
   const grid = document.getElementById('grid');
+  function layout() {
+    grid.style.gridTemplateColumns = (COLS && window.innerWidth >= 820)
+      ? 'repeat(' + COLS + ',minmax(0,1fr))' : 'repeat(auto-fit,minmax(176px,1fr))';
+  }
+  layout(); window.addEventListener('resize', layout);
   DATA.forEach((d, i) => {
     const card = document.createElement('div');
     card.className = 'card';
@@ -2252,10 +2522,11 @@ KPI_STRIP_TEMPLATE = r"""<!doctype html>
   fit(); window.addEventListener('resize', fit); setTimeout(fit, 300);
 </script></body></html>"""
 
-def kpi_strip(items, height=140):
+def kpi_strip(items, height=140, cols=None):
     """Render the dashboard KPI row with animated counters and 3D hover tilt. Display only."""
     payload = json.dumps(items, default=float).replace("</", "<\\/")
-    components.html(KPI_STRIP_TEMPLATE.replace("__DATA__", payload), height=height)
+    html_doc = KPI_STRIP_TEMPLATE.replace("__DATA__", payload).replace("__COLS__", str(int(cols) if cols else 0))
+    components.html(html_doc, height=height)
 
 
 # ---------- Chart helpers (display only) ----------
@@ -2294,10 +2565,11 @@ if menu == "Dashboard":
     _a_out = int((_ap["qty"] <= 0).sum())
     _a_low = int(((_ap["qty"] > 0) & (_ap["qty"] <= _ap["min_stock"])).sum())
     _a_pend = len(transfer_rows(status="PENDING"))
+    _a_loan = pending_loan_count(None if role == "Admin" else assigned_warehouse)
     _accent = "#D6453D" if _a_out else ("#D9822B" if (_a_low or _a_pend) else "#1E9E6A")
 
     # Single notification bell. Details open directly on the Dashboard.
-    _notification_count = _a_out + _a_low + _a_pend
+    _notification_count = _a_out + _a_low + _a_pend + _a_loan
 
     if "_show_dashboard_notifications" not in st.session_state:
         st.session_state["_show_dashboard_notifications"] = False
@@ -2318,7 +2590,7 @@ if menu == "Dashboard":
 
     if st.session_state.get("_show_dashboard_notifications", False):
         st.markdown("### 🔔 Notifications")
-        _notification_cols = st.columns(3)
+        _notification_cols = st.columns(4)
 
         with _notification_cols[0]:
             with st.container(border=True):
@@ -2357,44 +2629,81 @@ if menu == "Dashboard":
                         _pending_details, hide_index=True, use_container_width=True
                     )
 
+        with _notification_cols[3]:
+            with st.container(border=True):
+                st.markdown(f"**Pending Loan Approvals ({_a_loan})**")
+                if _a_loan == 0:
+                    st.success("No pending loan requests.")
+                else:
+                    _lp = loan_request_rows(None, None if role == "Admin" else assigned_warehouse, "PENDING")
+                    st.dataframe(_lp[["ID", "Date", "Party", "Product", "Entry", "Quantity", "Requested_By"]],
+                                 hide_index=True, use_container_width=True)
+
     prod_df = query("SELECT id, name, sku, product_type FROM products WHERE active=1 ORDER BY name")
     var_df = query("SELECT product_id, variant_code FROM product_variants ORDER BY variant_code")
 
-    # ---- Filters: date range, warehouse, product type, product, variant ----
-    f1, f2, f3, f4, f5, f6 = st.columns([1, 1, 1.25, 1, 1.5, 1], gap="small")
-    d_from = f1.date_input("From", value=today.replace(day=1), key="dash_from")
-    d_to = f2.date_input("To", value=today, key="dash_to")
-    if role == "Admin":
-        wh_df = query("SELECT id, name FROM warehouses ORDER BY name")
-        sel_wh = f3.selectbox("Warehouse", ["All Warehouses"] + wh_df["name"].tolist(), key="top_dashboard_warehouse")
-        dash_wid = None if sel_wh == "All Warehouses" else int(wh_df.loc[wh_df["name"] == sel_wh, "id"].iloc[0])
-        wh_total = len(wh_df) if dash_wid is None else 1
-    else:
-        f3.markdown(scope_chip("Warehouse", warehouse_label), unsafe_allow_html=True)
-        dash_wid, wh_total = assigned_warehouse, 1
-    sel_type = f4.selectbox("Product Type", ["All Types"] + sorted(prod_df["product_type"].dropna().unique().tolist()), key="dash_type")
-    pool = prod_df if sel_type == "All Types" else prod_df[prod_df["product_type"] == sel_type]
-    pmap = {f"{r['name']} | {r['sku']}": int(r["id"]) for _, r in pool.iterrows()}
-    sel_prod = f5.selectbox("Product", ["All Products"] + list(pmap), key="dash_product")
-    dash_pid = None if sel_prod == "All Products" else pmap[sel_prod]
-    vpool = var_df if dash_pid is None else var_df[var_df["product_id"] == dash_pid]
-    sel_var = f6.selectbox("Variant", ["All Variants"] + sorted(vpool["variant_code"].astype(str).unique().tolist()), key="dash_variant")
+    st.markdown("""
+    <style>
+      [data-testid="stMain"] button[data-baseweb="tab"] { font-weight:700; font-size:.92rem; padding:.6rem 1.1rem; }
+      .dash-note { color:#72697E; font-size:.8rem; margin:-.2rem 0 .6rem; }
+      /* keep the page steady while filters refresh (no grey-out flash) */
+      div[data-stale="true"], [data-testid="stMain"] [data-stale="true"] { opacity: 1 !important; transition: none !important; }
+      .loan-total { display:inline-block; padding:.15rem .6rem; border-radius:999px; font-weight:800; font-size:.8rem; }
+      .loan-total.recv { background:rgba(14,138,140,.12); color:#0A6567; }
+      .loan-total.pay { background:rgba(217,130,43,.15); color:#9A5A12; }
+    </style>
+    """, unsafe_allow_html=True)
 
-    if d_from > d_to:
-        st.error("'From' date cannot be after 'To' date.")
-        st.stop()
+    # ---- Filters: Warehouse (Admin) / Month / Product ----
+    def _reset_dash_filters():
+        for _k in [k for k in st.session_state.keys() if str(k).startswith("dash_f_")]:
+            del st.session_state[_k]
 
-    # Quick actions share one compact row.
-    if role == "Admin":
-        quick_actions = [("Stock In", "Stock In"), ("Stock Out", "Stock Out"), ("Transfer", "Stock Transfer"),
-                         ("Add product", "Products"), ("Stock Report", "Stock Report")]
+    month_opts = {"All Time": None}
+    _y, _m = today.year, today.month
+    for _ in range(12):
+        month_opts[date(_y, _m, 1).strftime("%B %Y")] = date(_y, _m, 1)
+        _m -= 1
+        if _m == 0:
+            _m, _y = 12, _y - 1
+
+    sel_type, sel_var = "All Types", "All Variants"
+    with st.container(border=True):
+        if role == "Admin":
+            f1, f2, f3, f4 = st.columns([1.25, 1.0, 1.7, 0.6])
+            _whs = query("SELECT id, name FROM warehouses ORDER BY name")
+            _wh_map = {str(r["name"]): int(r["id"]) for _, r in _whs.iterrows()}
+            wh_pick = f1.selectbox("Warehouse", ["All Warehouses"] + list(_wh_map), key="dash_f_wh")
+            dash_wid = None if wh_pick == "All Warehouses" else _wh_map[wh_pick]
+        else:
+            f2, f3, f4 = st.columns([1.0, 1.7, 0.6])
+            f1 = None
+            dash_wid = assigned_warehouse                # warehouse users stay pinned to their own
+            wh_pick = warehouse_label
+        mo_pick = f2.selectbox("Month", list(month_opts), index=1, key="dash_f_month")
+        _plist = prod_df if dash_wid is None else assigned_products(dash_wid)
+        pr_map = {"All Products": None}
+        for _, r in _plist.iterrows():
+            pr_map[f"{r['name']} | {r['sku']}"] = int(r["id"])
+        pr_pick = f3.selectbox("Product", list(pr_map), key=f"dash_f_prod_{dash_wid}")
+        dash_pid = pr_map[pr_pick]
+        f4.markdown("<div style='height:1.72rem'></div>", unsafe_allow_html=True)
+        f4.button("Reset", on_click=_reset_dash_filters, key="dash_reset_btn", use_container_width=True)
+
+    _mo = month_opts[mo_pick]
+    if _mo is None:
+        _first = query("SELECT MIN(tx_date) d FROM stock_transactions").iloc[0, 0]
+        try:
+            d_from = datetime.strptime(str(_first)[:10], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            d_from = today.replace(day=1)
+        d_to, period_label = today, "All time"
     else:
-        quick_actions = [("Stock In", "Stock In"), ("Stock Out", "Stock Out"), ("Transfer", "Stock Transfer"),
-                         ("Stock Report", "Stock Report"), ("Reports", "Reports")]
-    qa_cols = st.columns(len(quick_actions) + 1, gap="small")
-    for _qi, (_qlabel, _qtarget) in enumerate(quick_actions):
-        qa_cols[_qi].button(_qlabel, key=f"qa_{_qtarget}", on_click=_goto, args=(_qtarget,),
-                            use_container_width=True, type="primary" if _qi == 0 else "secondary")
+        d_from = _mo
+        d_to = (_mo.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        period_label = mo_pick
+    scope_name = "All warehouses" if dash_wid is None else str(wh_pick)
+    wh_total = len(query("SELECT id FROM warehouses")) if role == "Admin" else 1
 
     # ---- Data (all from the database; Warehouse Users are pinned to their own warehouse) ----
     mv_type = None if sel_type == "All Types" else sel_type
@@ -2409,177 +2718,507 @@ if menu == "Dashboard":
         lots = lots[lots["variant"].astype(str) == mv_var]
     lots = add_lot_status(lots)
 
-    today_mv = movement_rows(today.isoformat(), today.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
-    in_today = float(today_mv.loc[today_mv["Movement"] == "IN", "Quantity"].sum())
-    out_today = float(today_mv.loc[today_mv["Movement"] == "OUT", "Quantity"].sum())
+    period_mv = movement_rows(d_from.isoformat(), d_to.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
+    in_period = float(period_mv.loc[period_mv["Movement"] == "IN", "Quantity"].sum())
+    out_period = float(period_mv.loc[period_mv["Movement"] == "OUT", "Quantity"].sum())
     low_df = prod[(prod["qty"] > 0) & (prod["qty"] <= prod["min_stock"])]
     out_df = prod[prod["qty"] <= 0]
-
     total_products = lots["product_id"].nunique() if mv_var else prod["product_id"].nunique()
-    kpi_strip([
-        {"label": "Total products", "value": total_products, "note": "Active, in selected scope", "accent": "#4F3068", "icon": "box"},
-        {"label": "Total variants", "value": lots["variant_id"].nunique(), "note": "With a registered lot", "accent": "#6B4A8B", "icon": "tag"},
-        {"label": "Total lots", "value": len(lots), "note": "Incl. zero-stock lots", "accent": "#0E8A8C", "icon": "layers"},
-        {"label": "Total stock quantity", "value": lots["qty"].sum(), "note": "Units on hand", "accent": "#0E8A8C", "icon": "box"},
-        {"label": "Stock in today", "value": in_today, "note": "Units received today", "accent": "#1E9E6A", "icon": "in"},
-        {"label": "Stock out today", "value": out_today, "note": "Units issued today", "accent": "#D9822B", "icon": "out"},
-        {"label": "Low stock items", "value": len(low_df), "note": "Above zero, at/below minimum", "accent": "#D9822B", "icon": "alert"},
+
+    # ---- Product loan balances ----
+    # Admin sees every warehouse; a Warehouse User only sees loan entries made in their own warehouse.
+    # due     = loan we GAVE that is still to come back to us  (given - returned to us)
+    # payable = loan we RECEIVED that we still have to return  (received - returned by us)
+    loan_wid = dash_wid          # Admin: selected warehouse (or all); Warehouse User: own warehouse
+
+    def loan_summary(party_type):
+        tbl = "customers" if party_type == "CUSTOMER" else "suppliers"
+        df = query(f"""
+            SELECT p.id party_id, p.name Party, pr.id product_id, pr.name Product, pr.sku SKU, pr.unit Unit,
+                   COALESCE(SUM(CASE WHEN l.entry_type='GIVEN' THEN l.quantity END),0) given,
+                   COALESCE(SUM(CASE WHEN l.entry_type='RETURN_IN' THEN l.quantity END),0) ret_in,
+                   COALESCE(SUM(CASE WHEN l.entry_type='RECEIVED' THEN l.quantity END),0) received,
+                   COALESCE(SUM(CASE WHEN l.entry_type='RETURN_OUT' THEN l.quantity END),0) ret_out
+            FROM product_loans l
+            JOIN {tbl} p ON p.id=l.party_id
+            JOIN products pr ON pr.id=l.product_id
+            WHERE l.party_type=? AND (? IS NULL OR l.warehouse_id=?) AND (? IS NULL OR l.product_id=?)
+            GROUP BY p.id, pr.id ORDER BY p.name, pr.name
+        """, (party_type, loan_wid, loan_wid, dash_pid, dash_pid))
+        df["due"] = df["given"] - df["ret_in"]
+        df["payable"] = df["received"] - df["ret_out"]
+        return df
+
+    cust_loans, supp_loans = loan_summary("CUSTOMER"), loan_summary("SUPPLIER")
+    to_receive = float(cust_loans["due"].sum() + supp_loans["due"].sum())
+    to_pay = float(cust_loans["payable"].sum() + supp_loans["payable"].sum())
+    n_recv = (cust_loans.loc[cust_loans["due"] > 0.004, "party_id"].nunique()
+              + supp_loans.loc[supp_loans["due"] > 0.004, "party_id"].nunique())
+    n_pay = (cust_loans.loc[cust_loans["payable"] > 0.004, "party_id"].nunique()
+             + supp_loans.loc[supp_loans["payable"] > 0.004, "party_id"].nunique())
+    total_stock_value = float(lots["value"].sum())       # quantity on hand x product unit value
+
+    kpis = [
+        {"label": "Total products", "value": total_products, "note": f"Active, {scope_name.lower()}", "accent": "#4F3068", "icon": "box"},
+        {"label": "Total stock quantity", "value": lots["qty"].sum(), "note": "Units on hand", "accent": "#0E8A8C", "icon": "layers"},
+        {"label": "Total Stock Value" if role == "Admin" else "Stock Value", "value": total_stock_value, "prefix": "PKR ",
+         "note": f"{scope_name}, stock on hand",
+         "accent": "#4F7CCB", "icon": "wallet"},
+        {"label": "Stock in", "value": in_period, "note": f"Units received, {period_label}", "accent": "#1E9E6A", "icon": "in"},
+        {"label": "Stock out", "value": out_period, "note": f"Units issued, {period_label}", "accent": "#D9822B", "icon": "out"},
+        {"label": "Low stock items", "value": len(low_df), "note": "At/below minimum", "accent": "#E0A030", "icon": "alert"},
         {"label": "Out of stock items", "value": len(out_df), "note": "At or below zero", "accent": "#D6453D", "icon": "alert"},
-        {"label": "Total warehouses", "value": wh_total, "note": "In selected scope", "accent": "#4F7CCB", "icon": "warehouse"},
-    ], height=270)
+        {"label": "Loan Given", "value": to_receive, "note": f"Units to get back ({n_recv} parties)", "accent": "#0E8A8C", "icon": "out"},
+        {"label": "Loan Received", "value": to_pay, "note": f"Units to return ({n_pay} parties)", "accent": "#D9822B", "icon": "in"},
+    ]
+    # 9 cards: 5 on the first row, 4 on the second (same for Admin and Warehouse User).
+    kpi_strip(kpis, height=285, cols=5)
+    st.caption("Stock quantity, stock value, low/out-of-stock and loan balances show the current position. "
+               "Stock in / out and the charts follow the selected month.")
     if mv_var:
         st.caption("Low / out-of-stock counts are product-level (the minimum level belongs to the product, not a variant).")
 
-    # ---- Charts row 1: In vs Out, warehouse distribution, product distribution ----
-    c1, c2, c3 = st.columns([1.5, 1, 1], gap="medium")
-    with c1:
-        with panel("Stock in vs stock out", f"{d_from:%d %b} - {d_to:%d %b %Y}"):
-            rng = movement_rows(d_from.isoformat(), d_to.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
-            rng = rng[rng["Movement"].isin(["IN", "OUT"])].copy()
-            if rng.empty:
-                st.info("No stock movements in this date range.")
-            else:
-                by_month = (d_to - d_from).days > 62
-                rng["Period"] = rng["Date"].astype(str).str[:7 if by_month else 10]
-                g = rng.groupby(["Period", "Movement"], as_index=False)["Quantity"].sum()
-                enc = dict(
-                    x=alt.X("Period:N", title=None, sort="ascending"),
-                    y=alt.Y("Quantity:Q", title=None),
-                    color=alt.Color("Movement:N", title=None, scale=alt.Scale(domain=["IN", "OUT"], range=["#0E8A8C", "#E08A2E"])),
-                    tooltip=["Period:N", "Movement:N", alt.Tooltip("Quantity:Q", format=",.0f")],
-                )
-                try:
-                    enc["xOffset"] = alt.XOffset("Movement:N")   # side-by-side bars (Altair 5)
-                except AttributeError:
-                    pass
-                st.altair_chart(alt.Chart(g).mark_bar(cornerRadiusEnd=3).encode(**enc).properties(height=210)
-                                .configure_view(stroke=None).configure_axis(**CHART_AXIS)
-                                .configure_legend(orient="top", labelColor="#241B2E"), use_container_width=True)
-    with c2:
-        with panel("Warehouse-wise stock", "Units on hand"):
-            by_wh = lots.groupby("warehouse", as_index=False)["qty"].sum().rename(columns={"warehouse": "Name", "qty": "Units"})
-            by_wh = by_wh[by_wh["Units"] > 0].sort_values("Units", ascending=False).head(8)
-            if by_wh.empty:
-                st.markdown("<div class='empty-note'>No stock on hand for these filters.</div>", unsafe_allow_html=True)
-            else:
-                bar_h(by_wh, "Name", "Units")
-    with c3:
-        with panel("Product-wise stock", "Share of units"):
-            by_prod = lots.groupby("product", as_index=False)["qty"].sum().sort_values("qty", ascending=False)
-            by_prod = by_prod[by_prod["qty"] > 0]
-            if by_prod.empty:
-                st.markdown("<div class='empty-note'>No stock on hand for these filters.</div>", unsafe_allow_html=True)
-            else:
-                top = by_prod.head(6).copy()
-                rest = by_prod["qty"].iloc[6:].sum()
-                if rest > 0:
-                    top = pd.concat([top, pd.DataFrame([{"product": "Others", "qty": rest}])], ignore_index=True)
-                donut = alt.Chart(top).mark_arc(innerRadius=48, outerRadius=82, cornerRadius=5, padAngle=0.02).encode(
-                    theta=alt.Theta("qty:Q"),
-                    color=alt.Color("product:N", legend=alt.Legend(orient="bottom", title=None, labelLimit=110, columns=2),
-                                    scale=alt.Scale(range=["#4F3068", "#0E8A8C", "#E0A030", "#6B4A8B", "#4F7CCB", "#1E9E6A", "#9AA5B1"])),
-                    tooltip=["product:N", alt.Tooltip("qty:Q", format=",.0f", title="Units")],
-                ).properties(height=210).configure_view(stroke=None)
-                st.altair_chart(donut, use_container_width=True)
+    _tabs = st.tabs(["Overview", "Customer Loan", "Supplier Loan", "Product List", "Stock Details"])
+    t_over, t_cust, t_supp, t_prodlist, t_details = _tabs
 
-    # ---- Charts row 2: monthly movement, variant-wise, top 10 products ----
-    c4, c5, c6 = st.columns([1.5, 1, 1], gap="medium")
-    with c4:
-        with panel("Monthly stock movement", "Last 12 months"):
-            m, y = today.month - 11, today.year
-            while m <= 0:
-                m, y = m + 12, y - 1
-            mon = movement_rows(date(y, m, 1).isoformat(), today.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
-            mon = mon[mon["Movement"].isin(["IN", "OUT"])].copy()
-            if mon.empty:
-                st.info("No stock movements in the last 12 months.")
+    # =====================================================================
+    # OVERVIEW
+    # =====================================================================
+    with t_over:
+        c1, c2, c3 = st.columns([1.5, 1, 1], gap="medium")
+        with c1:
+            with panel("Stock in vs stock out", f"{d_from:%d %b} - {d_to:%d %b %Y}"):
+                rng = movement_rows(d_from.isoformat(), d_to.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
+                rng = rng[rng["Movement"].isin(["IN", "OUT"])].copy()
+                if rng.empty:
+                    st.info("No stock movements in this date range.")
+                else:
+                    by_month = (d_to - d_from).days > 62
+                    rng["Period"] = rng["Date"].astype(str).str[:7 if by_month else 10]
+                    g = rng.groupby(["Period", "Movement"], as_index=False)["Quantity"].sum()
+                    _ang = 0 if g["Period"].nunique() <= 6 else -45
+                    enc = dict(
+                        x=alt.X("Period:N", title=None, sort="ascending", axis=alt.Axis(labelAngle=_ang)),
+                        y=alt.Y("Quantity:Q", title=None),
+                        color=alt.Color("Movement:N", title=None, scale=alt.Scale(domain=["IN", "OUT"], range=["#0E8A8C", "#E08A2E"])),
+                        tooltip=["Period:N", "Movement:N", alt.Tooltip("Quantity:Q", format=",.0f")],
+                    )
+                    try:
+                        enc["xOffset"] = alt.XOffset("Movement:N")   # side-by-side bars (Altair 5)
+                    except AttributeError:
+                        pass
+                    st.altair_chart(alt.Chart(g).mark_bar(cornerRadiusEnd=3).encode(**enc).properties(height=240)
+                                    .configure_view(stroke=None).configure_axis(**CHART_AXIS)
+                                    .configure_legend(orient="top", labelColor="#241B2E"), use_container_width=True)
+        with c2:
+            if role == "Admin":
+                with panel("Warehouse-wise stock value", "Units and value (PKR)"):
+                    all_wh = query("SELECT name warehouse FROM warehouses ORDER BY name")
+                    gw = lots.groupby("warehouse", as_index=False).agg(Units=("qty", "sum"), Value=("value", "sum"))
+                    wtab = all_wh.merge(gw, on="warehouse", how="left").fillna({"Units": 0.0, "Value": 0.0})
+                    wtab = wtab.rename(columns={"warehouse": "Warehouse", "Value": "Stock Value (PKR)"})
+                    wtab = pd.concat([wtab, pd.DataFrame([{"Warehouse": "Total", "Units": wtab["Units"].sum(),
+                                                           "Stock Value (PKR)": wtab["Stock Value (PKR)"].sum()}])],
+                                     ignore_index=True)
+                    st.dataframe(wtab.style.format({"Units": "{:,.0f}", "Stock Value (PKR)": "{:,.0f}"}),
+                                 use_container_width=True, hide_index=True, height=min(260, 45 + 36 * len(wtab)))
+                    if total_stock_value <= 0 and lots["qty"].sum() > 0:
+                        st.caption("Stock value is 0 because the products have no Unit Value (rate). Set it on the Products page.")
             else:
-                mon["Month"] = mon["Date"].astype(str).str[:7]
-                g = mon.groupby(["Month", "Movement"], as_index=False)["Quantity"].sum()
-                line = alt.Chart(g).mark_line(point=alt.OverlayMarkDef(size=55, filled=True), strokeWidth=3, interpolate="monotone").encode(
-                    x=alt.X("Month:N", title=None, sort="ascending"), y=alt.Y("Quantity:Q", title=None),
-                    color=alt.Color("Movement:N", title=None, scale=alt.Scale(domain=["IN", "OUT"], range=["#0E8A8C", "#E08A2E"])),
-                    tooltip=["Month:N", "Movement:N", alt.Tooltip("Quantity:Q", format=",.0f")],
-                ).properties(height=210)
-                st.altair_chart(legend_select(line, "Movement").configure_view(stroke=None).configure_axis(**CHART_AXIS)
-                                .configure_legend(orient="top", labelColor="#241B2E"), use_container_width=True)
-    with c5:
-        with panel("Variant-wise stock", "Top 8 variants"):
-            vv = lots.assign(Name=lots["product"] + " / " + lots["variant"].astype(str)).groupby("Name", as_index=False)["qty"].sum()
-            vv = vv[vv["qty"] > 0].sort_values("qty", ascending=False).head(8).rename(columns={"qty": "Units"})
-            if vv.empty:
-                st.markdown("<div class='empty-note'>No variant stock for these filters.</div>", unsafe_allow_html=True)
+                with panel("Needs attention", "Low and out of stock"):
+                    attn = pd.concat([out_df, low_df]).drop_duplicates(subset=["product_id"]) if (len(out_df) or len(low_df)) else out_df
+                    if attn.empty:
+                        st.markdown("<div class='empty-note'>All stock levels are healthy.</div>", unsafe_allow_html=True)
+                    else:
+                        attn = attn.assign(Status=[stock_status(q, m) for q, m in zip(attn["qty"], attn["min_stock"])])
+                        attn = attn.rename(columns={"product": "Product", "qty": "Stock", "min_stock": "Min", "unit": "Unit"})
+                        st.dataframe(style_status(attn[["Product", "Stock", "Min", "Unit", "Status"]]),
+                                     use_container_width=True, hide_index=True, height=240)
+        with c3:
+            with panel("Product-wise stock", "Share of units"):
+                by_prod = lots.groupby("product", as_index=False)["qty"].sum().sort_values("qty", ascending=False)
+                by_prod = by_prod[by_prod["qty"] > 0]
+                if by_prod.empty:
+                    st.markdown("<div class='empty-note'>No stock on hand for these filters.</div>", unsafe_allow_html=True)
+                else:
+                    top = by_prod.head(6).copy()
+                    rest = by_prod["qty"].iloc[6:].sum()
+                    if rest > 0:
+                        top = pd.concat([top, pd.DataFrame([{"product": "Others", "qty": rest}])], ignore_index=True)
+                    donut = alt.Chart(top).mark_arc(innerRadius=48, outerRadius=82, cornerRadius=5, padAngle=0.02).encode(
+                        theta=alt.Theta("qty:Q"),
+                        color=alt.Color("product:N", legend=alt.Legend(orient="bottom", title=None, labelLimit=110, columns=2),
+                                        scale=alt.Scale(range=["#4F3068", "#0E8A8C", "#E0A030", "#6B4A8B", "#4F7CCB", "#1E9E6A", "#9AA5B1"])),
+                        tooltip=["product:N", alt.Tooltip("qty:Q", format=",.0f", title="Units")],
+                    ).properties(height=250).configure_view(stroke=None)
+                    st.altair_chart(donut, use_container_width=True)
+
+        with st.expander("More charts (monthly movement, variants, top 10 products)"):
+            c4, c5, c6 = st.columns([1.5, 1, 1], gap="medium")
+            with c4:
+                with panel("Monthly stock movement", "Last 12 months"):
+                    m, y = today.month - 11, today.year
+                    while m <= 0:
+                        m, y = m + 12, y - 1
+                    mon = movement_rows(date(y, m, 1).isoformat(), today.isoformat(), dash_wid, dash_pid, mv_type, mv_var)
+                    mon = mon[mon["Movement"].isin(["IN", "OUT"])].copy()
+                    if mon.empty:
+                        st.info("No stock movements in the last 12 months.")
+                    else:
+                        mon["Month"] = mon["Date"].astype(str).str[:7]
+                        g = mon.groupby(["Month", "Movement"], as_index=False)["Quantity"].sum()
+                        line = alt.Chart(g).mark_line(point=alt.OverlayMarkDef(size=55, filled=True), strokeWidth=3, interpolate="monotone").encode(
+                            x=alt.X("Month:N", title=None, sort="ascending"), y=alt.Y("Quantity:Q", title=None),
+                            color=alt.Color("Movement:N", title=None, scale=alt.Scale(domain=["IN", "OUT"], range=["#0E8A8C", "#E08A2E"])),
+                            tooltip=["Month:N", "Movement:N", alt.Tooltip("Quantity:Q", format=",.0f")],
+                        ).properties(height=210)
+                        st.altair_chart(legend_select(line, "Movement").configure_view(stroke=None).configure_axis(**CHART_AXIS)
+                                        .configure_legend(orient="top", labelColor="#241B2E"), use_container_width=True)
+            with c5:
+                with panel("Variant-wise stock", "Top 8 variants"):
+                    vv = lots.assign(Name=lots["product"] + " / " + lots["variant"].astype(str)).groupby("Name", as_index=False)["qty"].sum()
+                    vv = vv[vv["qty"] > 0].sort_values("qty", ascending=False).head(8).rename(columns={"qty": "Units"})
+                    if vv.empty:
+                        st.markdown("<div class='empty-note'>No variant stock for these filters.</div>", unsafe_allow_html=True)
+                    else:
+                        bar_h(vv, "Name", "Units", color="#6B4A8B", row_h=26, min_h=100)
+            with c6:
+                with panel("Top 10 products", "By stock quantity"):
+                    tp = by_prod.head(10).rename(columns={"product": "Name", "qty": "Units"}) if not by_prod.empty else by_prod
+                    if tp.empty:
+                        st.markdown("<div class='empty-note'>No stock on hand for these filters.</div>", unsafe_allow_html=True)
+                    else:
+                        bar_h(tp, "Name", "Units", color="#4F3068", row_h=22, min_h=100)
+
+    # =====================================================================
+    # LOANS (Admin only)
+    # =====================================================================
+    def render_loan_requests(p_key, ptype):
+        pl = ptype.lower()
+        reqs = loan_request_rows(p_key, None if role == "Admin" else assigned_warehouse)
+        pend = reqs[reqs["Status"] == "PENDING"]
+        done_reqs = reqs[reqs["Status"] != "PENDING"].head(50)
+        title = (f"Pending {pl} loan approvals ({len(pend)})" if role == "Admin"
+                 else f"Your {pl} loan requests ({len(pend)} pending)")
+        with st.expander(title, expanded=len(pend) > 0):
+            if pend.empty:
+                st.success("No pending loan requests.")
             else:
-                bar_h(vv, "Name", "Units", color="#6B4A8B", row_h=26, min_h=100)
-    with c6:
-        with panel("Top 10 products", "By stock quantity"):
-            tp = by_prod.head(10).rename(columns={"product": "Name", "qty": "Units"}) if not by_prod.empty else by_prod
-            if tp.empty:
-                st.markdown("<div class='empty-note'>No stock on hand for these filters.</div>", unsafe_allow_html=True)
+                st.dataframe(pend[["ID", "Date", "Party", "Product", "Warehouse", "Variant", "Lot", "Entry", "Quantity",
+                                   "Unit", "Requested_By", "Requested_At", "Remarks"]].style.format({"Quantity": "{:,.0f}"}),
+                             hide_index=True, use_container_width=True)
+            if role == "Admin" and not pend.empty:
+                choices = {f"#{int(r['ID'])} | {r['Party']} | {r['Entry']} | {r['Product']} x {float(r['Quantity']):,.0f} | by {r['Requested_By']}": int(r["ID"])
+                           for _, r in pend.iterrows()}
+                chosen = st.selectbox("Select pending request", list(choices), key=f"lr_sel_{p_key}")
+                rid = choices[chosen]
+                reason = st.text_input("Rejection reason (required only when rejecting)", key=f"lr_reason_{p_key}_{rid}")
+                ok = st.checkbox("I confirm this action on the selected request", key=f"lr_ok_{p_key}_{rid}")
+                a, b = st.columns(2)
+                if a.button("Approve & Post Stock", type="primary", use_container_width=True, key=f"lr_app_{p_key}_{rid}"):
+                    if not ok:
+                        st.error("Tick the confirmation box first.")
+                    else:
+                        try:
+                            ref_no, k_ = approve_loan_request(rid, st.session_state.username)
+                        except Exception as e:
+                            st.error(str(e))
+                        else:
+                            flash_rerun(f"Approved. Stock {k_} posted. Reference: {ref_no}")
+                if b.button("Reject Request", use_container_width=True, key=f"lr_rej_{p_key}_{rid}"):
+                    if not ok:
+                        st.error("Tick the confirmation box first.")
+                    elif not reason.strip():
+                        st.error("Please enter a rejection reason.")
+                    else:
+                        try:
+                            reject_loan_request(rid, st.session_state.username, reason)
+                        except Exception as e:
+                            st.error(str(e))
+                        else:
+                            flash_rerun("Request rejected; stock unchanged.")
+            if not done_reqs.empty:
+                st.markdown("**Reviewed requests**")
+                st.dataframe(done_reqs[["ID", "Date", "Party", "Product", "Entry", "Quantity", "Status", "Requested_By",
+                                        "Reviewed_By", "Reviewed_At", "Review_Notes", "Reference"]],
+                             hide_index=True, use_container_width=True, height=min(300, 60 + 35 * len(done_reqs)))
+
+    def render_loan_tab(p_key):
+        is_c = p_key == "CUSTOMER"
+        ptype = "Customer" if is_c else "Supplier"
+        pl = ptype.lower()
+        summary = cust_loans if is_c else supp_loans
+
+        st.markdown(
+            f"<span class='loan-total recv'>Loan given - to get back: {summary['due'].sum():,.0f} units</span> &nbsp; "
+            f"<span class='loan-total pay'>Loan received - to return: {summary['payable'].sum():,.0f} units</span>",
+            unsafe_allow_html=True)
+
+        with st.expander(f"New {pl} loan entry", expanded=False):
+            if role == "Admin":
+                st.caption("Stock updates automatically: product given out leaves your inventory, product received is added to it.")
             else:
-                bar_h(tp, "Name", "Units", color="#4F3068", row_h=22, min_h=100)
+                st.caption("Your entry is sent to Admin for approval. Stock does NOT change until the Admin approves it.")
+            p_tbl = "customers" if is_c else "suppliers"
+            parties = query(f"SELECT id, name FROM {p_tbl} WHERE active=1 ORDER BY name")
+            loan_whs = (query("SELECT id, name FROM warehouses ORDER BY name") if role == "Admin"
+                        else query("SELECT id, name FROM warehouses WHERE id=?", (assigned_warehouse,)))
+            if parties.empty:
+                st.info(f"No {pl}s found. Add one on the {ptype}s page first.")
+            elif loan_whs.empty:
+                st.info("Create a warehouse first.")
+            else:
+                entry_opts = {
+                    f"We gave loan to {pl} (stock out)": "GIVEN",
+                    f"We received loan from {pl} (stock in)": "RECEIVED",
+                    f"{ptype} returned our loan (stock in)": "RETURN_IN",
+                    f"We returned {pl}'s loan (stock out)": "RETURN_OUT",
+                }
+                what = st.selectbox("Entry", list(entry_opts), key=f"ln_entry_{p_key}")
+                etype = entry_opts[what]
+                kind = "OUT" if etype in ("GIVEN", "RETURN_OUT") else "IN"
+                st.markdown(f"**Stock effect:** {'OUT - quantity is deducted from the selected lot' if kind == 'OUT' else 'IN - quantity is added to the selected lot'}")
 
-    # ---- Detail tables: nothing is hidden; every list is searchable and exportable via the page tools ----
-    t_stock, t_low, t_out, t_tx, t_tr, t_cash = st.tabs([
-        f"Stock overview ({len(lots)})", f"Low stock ({len(low_df)})", f"Out of stock ({len(out_df)})",
-        "Recent transactions", "Recent transfers", "Petty cash"])
+                lw_map = {str(r["name"]): int(r["id"]) for _, r in loan_whs.iterrows()}
+                if role == "Admin":
+                    lw_name = st.selectbox("Warehouse", list(lw_map), key=f"ln_wh_{p_key}")
+                else:
+                    lw_name = list(lw_map)[0]
+                    st.text_input("Warehouse", value=lw_name, disabled=True, key=f"ln_wh_locked_{p_key}")
+                l_wid = lw_map[lw_name]
+                l_prods = assigned_products(l_wid)
+                if l_prods.empty:
+                    st.info("No products assigned to this warehouse. Assign them in Products first.")
+                else:
+                    lp_map = {f"{r['name']} | {r['sku']} | {r['product_type']}": int(r["id"]) for _, r in l_prods.iterrows()}
+                    lp_label = st.selectbox("Product", list(lp_map), key=f"ln_p_{p_key}_{l_wid}")
+                    l_pid = lp_map[lp_label]
+                    l_prow = l_prods[l_prods["id"] == l_pid].iloc[0]
+                    l_vid = product_variant_selector(l_pid, f"ln_v_{p_key}_{l_wid}_{l_pid}")
+                    if l_vid is not None:
+                        l_lots = warehouse_lots(l_wid, l_pid, l_vid)
+                        l_lid, l_lot_no = None, None
+                        if kind == "IN":
+                            opts = ["+ Create New Lot"] + [f"{r['lot_number']} - {float(r['balance']):g} {l_prow['unit']}" for _, r in l_lots.iterrows()]
+                            ch = st.selectbox("Lot Number", opts, key=f"ln_lot_{p_key}_{kind}_{l_wid}_{l_pid}_{l_vid}")
+                            if ch == "+ Create New Lot":
+                                l_lot_no = st.text_input("New Lot Number *", placeholder="e.g. LOT-001", key=f"ln_newlot_{p_key}_{l_wid}_{l_pid}_{l_vid}")
+                            else:
+                                _row = l_lots.iloc[opts.index(ch) - 1]
+                                l_lid, l_lot_no = int(_row["id"]), str(_row["lot_number"])
+                        elif l_lots.empty:
+                            st.info("No lots exist for this variant in this warehouse, so there is nothing to give out.")
+                        else:
+                            opts = {f"{r['lot_number']} - {float(r['balance']):g} {l_prow['unit']}": int(r["id"]) for _, r in l_lots.iterrows()}
+                            ch = st.selectbox("Lot Number", list(opts), key=f"ln_lot_{p_key}_{kind}_{l_wid}_{l_pid}_{l_vid}")
+                            l_lid = opts[ch]
+                            l_lot_no = str(l_lots.loc[l_lots["id"] == l_lid, "lot_number"].iloc[0])
+                        if kind == "IN" or l_lid is not None:
+                            l_avail = inv.lot_balance(DB, l_lid) if l_lid is not None else 0
+                            st.metric("Selected Lot Available", f"{l_avail:g} {l_prow['unit']}")
+                            pmap_l = {f"{r['name']} | ID {int(r['id'])}": (int(r["id"]), str(r["name"])) for _, r in parties.iterrows()}
+                            with st.form(f"loan_form_{p_key}_{etype}", clear_on_submit=True):
+                                a, b = st.columns(2)
+                                who = a.selectbox(ptype, list(pmap_l))
+                                l_date = b.date_input("Date", value=today)
+                                c, d = st.columns(2)
+                                l_qty = c.number_input(f"Quantity ({l_prow['unit']})", min_value=1, step=1)
+                                l_note = d.text_input("Remarks (optional)")
+                                st.caption("A reference number is generated automatically when you save.")
+                                l_ok = st.checkbox("I confirm the party, warehouse, product, variant, lot and quantity are correct")
+                                l_save = st.form_submit_button("Save entry" if role == "Admin" else "Submit for Admin Approval",
+                                                           use_container_width=True, type="primary")
+                            if l_save:
+                                pid_l, party_name = pmap_l[who]
+                                row_l = summary[(summary["party_id"] == pid_l) & (summary["product_id"] == l_pid)]
+                                due_now = float(row_l["due"].iloc[0]) if not row_l.empty else 0.0
+                                payable_now = float(row_l["payable"].iloc[0]) if not row_l.empty else 0.0
+                                if kind == "IN" and l_lid is None and not str(l_lot_no or "").strip():
+                                    st.error("New Lot Number is required.")
+                                elif not l_ok:
+                                    st.error("Please tick the confirmation box before saving.")
+                                elif kind == "OUT" and l_qty > l_avail:
+                                    st.error(f"Not enough stock. Available in this lot: {l_avail:g} {l_prow['unit']}. Negative stock is not allowed.")
+                                elif etype == "RETURN_IN" and l_qty > due_now + 0.004:
+                                    st.error(f"Return quantity ({l_qty:,.0f}) is more than the loan given and still due ({due_now:,.0f}) for this product.")
+                                elif etype == "RETURN_OUT" and l_qty > payable_now + 0.004:
+                                    st.error(f"Return quantity ({l_qty:,.0f}) is more than the loan received and still payable ({payable_now:,.0f}) for this product.")
+                                else:
+                                    _rec = dict(loan_date=l_date.isoformat(), party_type=p_key, party_id=pid_l,
+                                                product_id=l_pid, entry_type=etype, quantity=float(l_qty),
+                                                unit=str(l_prow["unit"]), warehouse_id=l_wid, variant_id=l_vid,
+                                                lot_id=l_lid, lot_number=l_lot_no, entry_label=what, note=l_note.strip())
+                                    if role == "Admin":
+                                        try:
+                                            ref_no, _k = post_loan_entry(_rec, st.session_state.username, st.session_state.username)
+                                            log_action("Product Loan Entry", f"{p_key} {party_name} {etype} {lp_label} x {l_qty:,.0f} ({kind}) {ref_no}")
+                                        except Exception as e:
+                                            st.error(str(e))
+                                        else:
+                                            flash_rerun(f"Product loan saved and stock {kind} posted. Reference: {ref_no}")
+                                    else:
+                                        try:
+                                            req_id = submit_loan_request(_rec, st.session_state.username)
+                                            log_action("Loan Request Submitted", f"#{req_id} {p_key} {party_name} {etype} {lp_label} x {l_qty:,.0f} ({kind})")
+                                        except Exception as e:
+                                            st.error(str(e))
+                                        else:
+                                            flash_rerun(f"Loan request #{req_id} sent to Admin for approval. Stock is unchanged until it is approved.")
 
-    def _alert_table(df):
-        view = df.rename(columns={"warehouse": "Warehouse", "product": "Product", "sku": "SKU", "type": "Type",
-                                  "qty": "Current Stock", "unit": "Unit", "min_stock": "Minimum Stock", "status": "Status"})
-        return view[["Warehouse", "Product", "SKU", "Type", "Current Stock", "Unit", "Minimum Stock", "Status"]]
+        render_loan_requests(p_key, ptype)
 
-    with t_stock:
-        if lots.empty:
-            st.info("No lots found for the selected filters.")
+        st.markdown(f"##### {ptype} loan ledger")
+        ledger = query("""
+            SELECT l.loan_date Date, COALESCE(c.name, s.name, '(deleted)') Party,
+                   COALESCE(pr.name,'(deleted)') Product,
+                   COALESCE(w.name,'') Warehouse, COALESCE(v.variant_code,'') Variant, COALESCE(l.lot_number,'') Lot,
+                   CASE l.entry_type WHEN 'GIVEN' THEN 'Loan given (stock out)'
+                        WHEN 'RECEIVED' THEN 'Loan received (stock in)'
+                        WHEN 'RETURN_IN' THEN 'Returned to us (stock in)'
+                        WHEN 'RETURN_OUT' THEN 'Returned by us (stock out)' ELSE l.entry_type END Entry,
+                   l.quantity Quantity, COALESCE(l.unit,'') Unit,
+                   COALESCE(l.stock_ref, l.reference_no, '') Reference, COALESCE(l.remarks,'') Remarks
+            FROM product_loans l
+            LEFT JOIN customers c ON l.party_type='CUSTOMER' AND c.id=l.party_id
+            LEFT JOIN suppliers s ON l.party_type='SUPPLIER' AND s.id=l.party_id
+            LEFT JOIN products pr ON pr.id=l.product_id
+            LEFT JOIN warehouses w ON w.id=l.warehouse_id
+            LEFT JOIN product_variants v ON v.id=l.variant_id
+            WHERE l.party_type=? AND (? IS NULL OR l.warehouse_id=?) AND (? IS NULL OR l.product_id=?)
+            ORDER BY l.loan_date DESC, l.id DESC
+        """, (p_key, loan_wid, loan_wid, dash_pid, dash_pid))
+        led_party = st.selectbox(f"Filter by {pl}", ["All"] + sorted(ledger["Party"].unique().tolist()),
+                                 key=f"loan_led_party_{p_key}")
+        if led_party != "All":
+            ledger = ledger[ledger["Party"] == led_party]
+            pb = summary[summary["Party"] == led_party]
+            if not pb.empty:
+                st.markdown(f"**{led_party} - balance by product**")
+                pb = pb.rename(columns={"given": "Loan Given", "ret_in": "Returned to us", "due": "Still Due From Them",
+                                        "received": "Loan Received", "ret_out": "Returned by us", "payable": "Still Payable By Us"})
+                cols_pb = ["Product", "SKU", "Loan Given", "Returned to us", "Still Due From Them",
+                           "Loan Received", "Returned by us", "Still Payable By Us", "Unit"]
+                st.dataframe(pb[cols_pb].style.format({c: "{:,.0f}" for c in cols_pb[2:8]}),
+                             use_container_width=True, hide_index=True, height=min(300, 60 + 35 * len(pb)))
+        if ledger.empty:
+            st.info("No entries yet.")
         else:
-            view = lots.rename(columns={"warehouse": "Warehouse", "product": "Product", "sku": "SKU", "type": "Type",
-                                        "variant": "Variant", "lot": "Lot", "qty": "Current Stock", "unit": "Unit",
-                                        "min_stock": "Minimum Stock", "status": "Status"})
-            st.dataframe(style_status(view[["Warehouse", "Product", "SKU", "Type", "Variant", "Lot", "Current Stock",
-                                            "Unit", "Minimum Stock", "Status"]]),
-                         use_container_width=True, hide_index=True, height=320)
-    with t_low:
-        if low_df.empty:
-            st.success("No products are below their minimum stock level.")
-        else:
-            st.dataframe(style_status(_alert_table(low_df)), use_container_width=True, hide_index=True, height=300)
-    with t_out:
-        if out_df.empty:
-            st.success("No products are out of stock.")
-        else:
-            st.dataframe(style_status(_alert_table(out_df)), use_container_width=True, hide_index=True, height=300)
-    with t_tx:
-        recent_tx = movement_rows(None, None, dash_wid, dash_pid, mv_type, mv_var, limit=40)
-        if recent_tx.empty:
-            st.info("No stock activity yet. Record a Stock In to see it here.")
-        else:
-            st.dataframe(recent_tx.drop(columns=["Remarks"]), use_container_width=True, hide_index=True, height=300)
-    with t_tr:
-        recent_tr = transfer_rows(limit=25, warehouse_id=dash_wid)
-        if recent_tr.empty:
-            st.info("No warehouse transfers yet.")
-        else:
-            st.dataframe(recent_tr, use_container_width=True, hide_index=True, height=300)
-    with t_cash:
-        petty_where, petty_params = "", []
+            st.dataframe(ledger.style.format({"Quantity": "{:,.0f}"}), use_container_width=True, hide_index=True, height=300)
+            st.caption("Only approved entries appear in this ledger. To correct a wrong entry, post the opposite entry or use Stock Adjustment, so stock stays consistent.")
+
+    with t_cust:
+        render_loan_tab("CUSTOMER")
+    with t_supp:
+        render_loan_tab("SUPPLIER")
+
+    # =====================================================================
+    # PRODUCT LIST
+    # =====================================================================
+    with t_prodlist:
+        plist = query("SELECT id product_id, name Product, sku SKU, product_type Type, unit Unit, min_stock, unit_cost "
+                      "FROM products WHERE active=1 ORDER BY name")
         if dash_wid is not None:
-            petty_where, petty_params = " WHERE pc.warehouse_id=?", [dash_wid]
-        petty_summary = query(f"""
-            SELECT w.name Warehouse,
-                   COALESCE(SUM(CASE WHEN pc.tx_type='FUND' THEN pc.amount ELSE 0 END),0) Cash_Given,
-                   COALESCE(SUM(CASE WHEN pc.tx_type='EXPENSE' THEN pc.amount ELSE 0 END),0) Cash_Used,
-                   COALESCE(SUM(CASE WHEN pc.tx_type='FUND' THEN pc.amount ELSE -pc.amount END),0) Balance
-            FROM warehouses w LEFT JOIN petty_cash pc ON pc.warehouse_id=w.id
-            {petty_where} GROUP BY w.id ORDER BY w.name
-        """, petty_params)
-        if not petty_summary.empty:
-            petty_summary = petty_summary.rename(columns={"Cash_Given": "Cash Given", "Cash_Used": "Cash Used", "Balance": "Remaining Balance"})
-            for _c in ["Cash Given", "Cash Used", "Remaining Balance"]:
-                petty_summary[_c] = petty_summary[_c].map(lambda x: f"PKR {x:,.0f}")
-            st.dataframe(petty_summary, use_container_width=True, hide_index=True)
+            plist = plist[plist["product_id"].isin(product_wh_stock(dash_wid)["product_id"])]
+        if sel_type != "All Types":
+            plist = plist[plist["Type"] == sel_type]
+        if dash_pid is not None:
+            plist = plist[plist["product_id"] == dash_pid]
+        agg = lots.groupby("product_id").agg(qty=("qty", "sum"), Variants=("variant_id", "nunique"),
+                                             Lots=("lot_id", "nunique"), value=("value", "sum")).reset_index()
+        plist = plist.merge(agg, on="product_id", how="left")
+        for _c in ("qty", "Variants", "Lots", "value"):
+            plist[_c] = plist[_c].fillna(0)
+        plist["min_stock"] = pd.to_numeric(plist["min_stock"], errors="coerce").fillna(0.0)
+        plist["Status"] = [stock_status(q, m) for q, m in zip(plist["qty"], plist["min_stock"])]
+        plist = plist.rename(columns={"qty": "Current Stock", "min_stock": "Minimum Stock"})
+        plist["Variants"], plist["Lots"] = plist["Variants"].astype(int), plist["Lots"].astype(int)
+        plist["Stock Value (PKR)"] = plist["value"].round(0)
+        plist = plist[["Product", "SKU", "Type", "Variants", "Lots", "Current Stock", "Unit", "Minimum Stock",
+                       "Status", "Stock Value (PKR)"]]
+
+        ps1, ps2 = st.columns([2, 1], gap="small")
+        p_search = ps1.text_input("Search product", placeholder="Name, SKU or type", key="dash_plist_search",
+                                  label_visibility="collapsed")
+        ps2.markdown(f"<div class='dash-note' style='text-align:right;margin-top:.55rem'>"
+                     f"<b>{len(plist)}</b> products in the list</div>", unsafe_allow_html=True)
+        if p_search.strip():
+            plist = plist[plist.astype(str).apply(lambda col: col.str.contains(p_search.strip(), case=False, na=False, regex=False)).any(axis=1)]
+        if plist.empty:
+            st.info("No products found.")
         else:
-            st.info("No petty cash records found.")
+            try:
+                styled = style_status(plist)
+                if hasattr(styled, "format"):
+                    styled = styled.format({"Stock Value (PKR)": "{:,.0f}"})
+            except Exception:
+                styled = plist
+            st.dataframe(styled, use_container_width=True, hide_index=True, height=440)
+            report_downloads(plist, "product_list", "dash_plist")
+
+    # =====================================================================
+    # STOCK DETAILS (existing detail tables, unchanged)
+    # =====================================================================
+    with t_details:
+        t_stock, t_low, t_out, t_tx, t_tr, t_cash = st.tabs([
+            f"Stock overview ({len(lots)})", f"Low stock ({len(low_df)})", f"Out of stock ({len(out_df)})",
+            "Recent transactions", "Recent transfers", "Petty cash"])
+
+        def _alert_table(df):
+            view = df.rename(columns={"warehouse": "Warehouse", "product": "Product", "sku": "SKU", "type": "Type",
+                                      "qty": "Current Stock", "unit": "Unit", "min_stock": "Minimum Stock", "status": "Status"})
+            return view[["Warehouse", "Product", "SKU", "Type", "Current Stock", "Unit", "Minimum Stock", "Status"]]
+
+        with t_stock:
+            if lots.empty:
+                st.info("No lots found for the selected filters.")
+            else:
+                view = lots.rename(columns={"warehouse": "Warehouse", "product": "Product", "sku": "SKU", "type": "Type",
+                                            "variant": "Variant", "lot": "Lot", "qty": "Current Stock", "unit": "Unit",
+                                            "min_stock": "Minimum Stock", "status": "Status"})
+                st.dataframe(style_status(view[["Warehouse", "Product", "SKU", "Type", "Variant", "Lot", "Current Stock",
+                                                "Unit", "Minimum Stock", "Status"]]),
+                             use_container_width=True, hide_index=True, height=320)
+        with t_low:
+            if low_df.empty:
+                st.success("No products are below their minimum stock level.")
+            else:
+                st.dataframe(style_status(_alert_table(low_df)), use_container_width=True, hide_index=True, height=300)
+        with t_out:
+            if out_df.empty:
+                st.success("No products are out of stock.")
+            else:
+                st.dataframe(style_status(_alert_table(out_df)), use_container_width=True, hide_index=True, height=300)
+        with t_tx:
+            recent_tx = movement_rows(None, None, dash_wid, dash_pid, mv_type, mv_var, limit=40)
+            if recent_tx.empty:
+                st.info("No stock activity yet. Record a Stock In to see it here.")
+            else:
+                st.dataframe(recent_tx.drop(columns=["Remarks"]), use_container_width=True, hide_index=True, height=300)
+        with t_tr:
+            recent_tr = transfer_rows(limit=25, warehouse_id=dash_wid)
+            if recent_tr.empty:
+                st.info("No warehouse transfers yet.")
+            else:
+                st.dataframe(recent_tr, use_container_width=True, hide_index=True, height=300)
+        with t_cash:
+            petty_where, petty_params = "", []
+            if dash_wid is not None:
+                petty_where, petty_params = " WHERE pc.warehouse_id=?", [dash_wid]
+            petty_summary = query(f"""
+                SELECT w.name Warehouse,
+                       COALESCE(SUM(CASE WHEN pc.tx_type='FUND' THEN pc.amount ELSE 0 END),0) Cash_Given,
+                       COALESCE(SUM(CASE WHEN pc.tx_type='EXPENSE' THEN pc.amount ELSE 0 END),0) Cash_Used,
+                       COALESCE(SUM(CASE WHEN pc.tx_type='FUND' THEN pc.amount ELSE -pc.amount END),0) Balance
+                FROM warehouses w LEFT JOIN petty_cash pc ON pc.warehouse_id=w.id
+                {petty_where} GROUP BY w.id ORDER BY w.name
+            """, petty_params)
+            if not petty_summary.empty:
+                petty_summary = petty_summary.rename(columns={"Cash_Given": "Cash Given", "Cash_Used": "Cash Used", "Balance": "Remaining Balance"})
+                for _c in ["Cash Given", "Cash Used", "Remaining Balance"]:
+                    petty_summary[_c] = petty_summary[_c].map(lambda x: f"PKR {x:,.0f}")
+                st.dataframe(petty_summary, use_container_width=True, hide_index=True)
+            else:
+                st.info("No petty cash records found.")
 
 
 # ---------- Stock Report ----------
@@ -2693,6 +3332,8 @@ elif menu == "Stock Report":
                         "Variant", "Lot_Number", "Quantity", "Date", "Minimum_Stock",
                         "Supplier", "Remarks"
                     ]
+                    if "Rate_Per_Unit" not in import_df.columns:      # older template without a rate column
+                        import_df["Rate_Per_Unit"] = ""
                     missing = sorted(set(import_required) - set(import_df.columns))
                     if missing:
                         st.error(
@@ -2701,17 +3342,19 @@ elif menu == "Stock Report":
                             + ". Download the Stock Excel Template above and use that format."
                         )
                     else:
-                        import_df = import_df[import_required]
+                        import_df = import_df[import_required + ["Rate_Per_Unit"]]
                         import_df = import_df[import_df["Product_SKU"].str.strip() != ""]
                         import_rows, import_errors, import_warnings = validate_stock_in_df(
                             import_df, scope_wid=assigned_warehouse, is_admin=(role == "Admin")
                         )
                         st.markdown("#### Import Preview")
                         st.dataframe(import_df.head(50), hide_index=True, use_container_width=True)
-                        ic1, ic2, ic3 = st.columns(3)
+                        ic1, ic2, ic3, ic4 = st.columns(4)
                         ic1.metric("Rows in file", len(import_df))
                         ic2.metric("Valid rows", len(import_rows))
                         ic3.metric("Errors", len(import_errors))
+                        ic4.metric("Value of this import",
+                                   f"PKR {sum(x['qty'] * x['rate'] for x in import_rows if x.get('rate')):,.0f}")
                         if import_errors:
                             st.error("Import blocked. Fix all errors; no stock has been saved.")
                             st.dataframe(pd.DataFrame(import_errors), hide_index=True, use_container_width=True)
@@ -2727,7 +3370,8 @@ elif menu == "Stock Report":
                             st.info(
                                 "On confirmation, quantities will be added to the selected warehouse lots. "
                                 "Supplier and Date will be saved in Stock History, and Minimum Stock will "
-                                "be updated for each product."
+                                "be updated for each product. Where a Rate_Per_Unit is given, the product's "
+                                "rate is updated (weighted average) so Stock Value stays correct."
                             )
                             if st.button(
                                 f"Confirm Import: {len(import_rows)} rows",
@@ -2791,6 +3435,9 @@ elif menu == "Stock Report":
                                             )
 
                                     for item in import_rows:
+                                        if item.get("rate"):
+                                            db.execute("UPDATE products SET unit_cost=? WHERE id=?",
+                                                       (calc_wavg_rate(db, item["pid"], item["qty"], item["rate"]), item["pid"]))
                                         lot_id = inv._get_or_create_lot(
                                             db, item["wid"], item["pid"], item["vid"], item["lot"]
                                         )
@@ -2805,7 +3452,7 @@ elif menu == "Stock Report":
                                         inv._audit(
                                             db, st.session_state.username, "Excel Initial Stock Import",
                                             f"Row {item['row']}; {item['sku']}/{item['variant']}/{item['lot']}; "
-                                            f"Qty {item['qty']:g}; Min {item['min_stock']:g}; Supplier {item['supplier']}"
+                                            f"Qty {item['qty']:g}; Rate {item['rate'] or 0:g}; Min {item['min_stock']:g}; Supplier {item['supplier']}"
                                         )
                                     db.commit()
                                     flash_rerun(
@@ -2839,7 +3486,8 @@ elif menu == "Alerts":
     adj = adjustment_rows(adj_from, date.today().isoformat())
     unusual = adj[pd.to_numeric(adj["Quantity"], errors="coerce").abs() >= threshold] if not adj.empty else adj
 
-    notification_total = len(a_out) + len(a_low) + len(a_pending) + len(unusual)
+    a_loan_pending = loan_request_rows(None, None if role == "Admin" else assigned_warehouse, "PENDING")
+    notification_total = len(a_out) + len(a_low) + len(a_pending) + len(unusual) + len(a_loan_pending)
     st.metric("Active Notifications", notification_total)
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Out of stock", len(a_out))
@@ -2873,6 +3521,15 @@ elif menu == "Alerts":
             st.dataframe(a_pending, hide_index=True, use_container_width=True)
             if role == "Admin":
                 st.button("Open Stock Transfer to review", on_click=_goto, args=("Stock Transfer",), key="alert_goto_transfer")
+    loan_pend_title = "Pending loan approvals" if role == "Admin" else "Your pending loan requests"
+    with st.expander(f"{loan_pend_title} ({len(a_loan_pending)})", expanded=len(a_loan_pending) > 0):
+        if a_loan_pending.empty:
+            st.success("No pending loan requests.")
+        else:
+            st.dataframe(a_loan_pending[["ID", "Date", "Party", "Product", "Warehouse", "Entry", "Quantity", "Unit", "Requested_By", "Requested_At"]],
+                         hide_index=True, use_container_width=True)
+            if role == "Admin":
+                st.button("Open Dashboard to review loans", on_click=_goto, args=("Dashboard",), key="alert_goto_loans")
     with st.expander(f"Unusual stock adjustments, last 60 days ({len(unusual)})", expanded=len(unusual) > 0):
         if unusual.empty:
             st.success("No adjustments at or above the threshold.")
@@ -3036,6 +3693,12 @@ elif menu in ['Stock In','Stock Out']:
                     a,b=st.columns(2)
                     day=a.date_input('Date',date.today())
                     qty=b.number_input(f"Quantity ({prow['unit']})",min_value=1,step=1)
+                    rate_in=0.0
+                    if kind=='IN':
+                        _cur_rate=float(query('SELECT COALESCE(unit_cost,0) r FROM products WHERE id=?',(pid,)).iloc[0,0])
+                        rate_in=st.number_input(f"Rate per {prow['unit']} (PKR) - optional",min_value=0.0,step=1.0,value=0.0,
+                                                help="Purchase price of ONE unit. Leave 0 to keep the current rate.")
+                        st.caption(f"Current rate: PKR {_cur_rate:,.2f} per {prow['unit']}. If you enter a rate, the product rate becomes the weighted average of old stock and this receipt.")
                     party_df=query('SELECT name FROM suppliers WHERE active=1 ORDER BY name' if kind=='IN'
                                    else 'SELECT name FROM customers WHERE active=1 ORDER BY name')
                     party_type='Supplier' if kind=='IN' else 'Customer'
@@ -3052,9 +3715,17 @@ elif menu in ['Stock In','Stock Out']:
                     else:
                         try:
                             ref_no=new_reference('SI' if kind=='IN' else 'SO')
+                            new_rate=None
+                            if kind=='IN' and rate_in>0:
+                                _rc=conn()
+                                try: new_rate=calc_wavg_rate(_rc,pid,qty,rate_in)
+                                finally: _rc.close()
                             inv.movement(DB,warehouse_id=wid,product_id=pid,variant_id=vid,
                                 lot_number=lot_number,lot_id=lid,kind=kind,quantity=qty,unit=str(prow['unit']),
                                 party=party,reference=ref_no,remarks=remarks,day=day.isoformat(),actor=st.session_state.username)
+                            if new_rate is not None:
+                                execute('UPDATE products SET unit_cost=? WHERE id=?',(new_rate,pid))
+                                log_action('Product Rate Updated',f"{prow['name']} | stock in {qty:g} @ {rate_in:g} | new average rate {new_rate:g} | {ref_no}")
                             flash_rerun(f'Stock {kind} saved against the exact selected lot. Reference: {ref_no}')
                         except Exception as e: st.error(str(e))
                 st.markdown('### Recent Lot Movements')
@@ -3647,13 +4318,13 @@ elif menu == "Reports":
         warehouse_params_pc = [assigned_warehouse]
 
     rep_wid = warehouse_map.get(selected_report_warehouse) if role == "Admin" else assigned_warehouse
-    tab1, tabV, tabL, tabW, tab2, tab3, tabA, tabVal, tab4, tab5 = st.tabs([
-        "Current Stock", "Variant-wise", "Lot-wise", "Warehouse", "Stock In / Out",
-        "Transfers", "Adjustments", "Valuation", "Petty Cash", "Excel Import / Export"
-    ])
+    # One report view: pick any report from a single list.
+    report_names = ["Current Stock", "Variant-wise", "Lot-wise", "Warehouse", "Stock In / Out",
+                    "Transfers", "Adjustments", "Valuation", "Petty Cash"]
+    rep_pick = st.selectbox("Report", report_names, key="report_pick")
 
     # ----- Current Stock (product level, same rules as the dashboard alerts) -----
-    with tab1:
+    if rep_pick == "Current Stock":
         position = monitored(product_wh_stock(rep_wid))
         if position.empty:
             st.info("No stock data available.")
@@ -3670,7 +4341,7 @@ elif menu == "Reports":
             report_downloads(out, "current_stock_report", "rep_cur")
 
     # ----- Variant-wise Stock -----
-    with tabV:
+    if rep_pick == "Variant-wise":
         lv = lot_stock(rep_wid)
         if lv.empty:
             st.info("No lots registered yet.")
@@ -3683,7 +4354,7 @@ elif menu == "Reports":
             report_downloads(vw, "variant_wise_stock_report", "rep_var")
 
     # ----- Lot-wise Stock -----
-    with tabL:
+    if rep_pick == "Lot-wise":
         ll = add_lot_status(lot_stock(rep_wid))
         if ll.empty:
             st.info("No lots registered yet.")
@@ -3700,7 +4371,7 @@ elif menu == "Reports":
             report_downloads(lw, "lot_wise_stock_report", "rep_lot")
 
     # ----- Warehouse Stock -----
-    with tabW:
+    if rep_pick == "Warehouse":
         lwh = lot_stock(rep_wid)
         if lwh.empty:
             st.info("No lots registered yet.")
@@ -3713,7 +4384,7 @@ elif menu == "Reports":
             report_downloads(ww, "warehouse_stock_report", "rep_wh")
 
     # ----- Stock Adjustments -----
-    with tabA:
+    if rep_pick == "Adjustments":
         adj_rep = adjustment_rows(from_s, to_s, rep_wid)
         if adj_rep.empty:
             st.info("No stock adjustments found for the selected period.")
@@ -3723,7 +4394,7 @@ elif menu == "Reports":
             report_downloads(adj_rep, "stock_adjustment_report", "rep_adj")
 
     # ----- Stock Valuation -----
-    with tabVal:
+    if rep_pick == "Valuation":
         lval = lot_stock(rep_wid)
         if lval.empty:
             st.info("No lots registered yet.")
@@ -3731,14 +4402,14 @@ elif menu == "Reports":
             vv = (lval.groupby(["warehouse", "product", "sku", "unit", "unit_cost"], as_index=False)
                   .agg(qty=("qty", "sum"), value=("value", "sum"))
                   .rename(columns={"warehouse": "Warehouse", "product": "Product", "sku": "SKU", "unit": "Unit",
-                                   "unit_cost": "Unit Cost", "qty": "Quantity", "value": "Stock Value"}))
-            st.metric("Total stock value", f"PKR {vv['Stock Value'].sum():,.0f}")
+                                   "unit_cost": "Unit Value (PKR)", "qty": "Quantity", "value": "Stock Value"}))
+            st.metric("Total Stock Value", f"PKR {vv['Stock Value'].sum():,.0f}")
             st.dataframe(vv, use_container_width=True, hide_index=True)
             report_downloads(vv, "stock_valuation_report", "rep_val")
 
 
     # ----- Stock Movement -----
-    with tab2:
+    if rep_pick == "Stock In / Out":
         movement = query(f"""
             SELECT st.id ID, st.tx_date Date, w.name Warehouse,
                    p.name Product, p.sku SKU, p.product_type Type,
@@ -3778,7 +4449,7 @@ elif menu == "Reports":
             )
 
     # ----- Transfers -----
-    with tab3:
+    if rep_pick == "Transfers":
         transfer_sql = """
             SELECT tr.id ID, tr.tx_date Date,
                    wf.name From_Warehouse, wt.name To_Warehouse,
@@ -3819,7 +4490,7 @@ elif menu == "Reports":
             )
 
     # ----- Petty Cash -----
-    with tab4:
+    if rep_pick == "Petty Cash":
         petty = query(f"""
             SELECT pc.id ID, pc.tx_date Date, w.name Warehouse,
                    pc.tx_type Type, pc.amount Amount,
@@ -3852,213 +4523,6 @@ elif menu == "Reports":
             )
 
 
-
-
-
-    # ----- Excel Import / Export: Stock In + Opening Balance -----
-    with tab5:
-        st.markdown("### Excel Import / Export")
-        import_mode = st.radio(
-            "Choose import type",
-            ["Stock In Import", "Opening Balance Import"],
-            horizontal=True,
-            key="stock_excel_import_mode"
-        )
-
-        if import_mode == "Stock In Import":
-            st.caption(
-                "Use this for new incoming stock. Imported rows are posted as normal Stock In "
-                "transactions and appear in Stock History."
-            )
-            required_columns = ['Warehouse', 'Product_SKU', 'Variant', 'Lot_Number',
-                                'Quantity', 'Supplier', 'Date', 'Remarks']
-            t1, t2 = st.columns(2)
-            t1.download_button(
-                "Download Stock In Template", stock_in_template_bytes(),
-                "stock_in_lot_template.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True, key="stock_in_template_dl"
-            )
-            stock_in_export = query("""SELECT w.name Warehouse,p.sku Product_SKU,v.variant_code Variant,
-                l.lot_number Lot_Number,t.quantity Quantity,t.source_or_issued_to Supplier,
-                t.tx_date Date,t.remarks Remarks
-                FROM stock_transactions t JOIN warehouses w ON w.id=t.warehouse_id
-                JOIN products p ON p.id=t.product_id JOIN product_variants v ON v.id=t.variant_id
-                JOIN inventory_lots l ON l.id=t.lot_id
-                WHERE t.tx_type='IN' AND COALESCE(t.reference_no,'')<>'OPENING_BALANCE_IMPORT'
-                ORDER BY t.id DESC""")
-            if role != 'Admin':
-                stock_in_export = stock_in_export[stock_in_export['Warehouse'] == warehouse_label]
-            t2.download_button(
-                "Export Stock In History", excel_bytes(stock_in_export),
-                "stock_in_history.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True, key="stock_in_export_dl"
-            )
-            uploaded = st.file_uploader("Upload Stock In Excel", type=["xlsx"], key="lot_stock_upload")
-            if uploaded is not None:
-                try:
-                    df = pd.read_excel(uploaded, dtype=str).fillna('')
-                    if not set(required_columns).issubset(df.columns):
-                        st.error("Missing columns: " + ", ".join(sorted(set(required_columns) - set(df.columns))))
-                    else:
-                        df = df[required_columns]
-                        df = df[df['Product_SKU'].str.strip() != '']
-                        rows, errors, warns = validate_stock_in_df(
-                            df, scope_wid=assigned_warehouse, is_admin=(role == "Admin")
-                        )
-                        st.markdown("**Import preview**")
-                        st.dataframe(df.head(30), hide_index=True, use_container_width=True)
-                        c1, c2, c3 = st.columns(3)
-                        c1.metric("Rows in file", len(df))
-                        c2.metric("Valid rows", len(rows))
-                        c3.metric("Errors", len(errors))
-                        if errors:
-                            st.error("Import blocked. Fix the Excel errors; nothing has been saved.")
-                            st.dataframe(pd.DataFrame(errors), hide_index=True, use_container_width=True)
-                        else:
-                            allow_duplicates = True
-                            if warns:
-                                st.warning("Possible duplicate Stock In records found. Review before importing.")
-                                st.dataframe(pd.DataFrame(warns), hide_index=True, use_container_width=True)
-                                allow_duplicates = st.checkbox(
-                                    "I reviewed these possible duplicates and want to continue",
-                                    key="stock_in_allow_dups"
-                                )
-                            if st.button(
-                                f"Import {len(rows)} Stock In Rows",
-                                disabled=(df.empty or not allow_duplicates),
-                                key="stock_in_import_btn", type="primary"
-                            ):
-                                c = conn()
-                                try:
-                                    c.execute("BEGIN IMMEDIATE")
-                                    for row in rows:
-                                        lot_id = inv._get_or_create_lot(
-                                            c, row['wid'], row['pid'], row['vid'], row['lot']
-                                        )
-                                        inv._post(
-                                            c, row['wid'], row['pid'], row['vid'], lot_id, 'IN',
-                                            row['qty'], row['unit'], row['supplier'], row['lot'],
-                                            row['remarks'], row['day']
-                                        )
-                                        inv._audit(
-                                            c, st.session_state.username, "Excel Stock In",
-                                            f"Row {row['row']}; {row['sku']}/{row['variant']}/{row['lot']}; {row['qty']:g}"
-                                        )
-                                    c.commit()
-                                    flash_rerun(f"Imported {len(rows)} Stock In rows successfully.")
-                                except Exception as ex:
-                                    c.rollback()
-                                    st.error(f"Import cancelled; no rows saved: {ex}")
-                                finally:
-                                    c.close()
-                except Exception as ex:
-                    st.error(f"Excel error: {ex}")
-
-        else:
-            st.caption(
-                "Use this only for stock that already exists physically but has not yet been entered "
-                "in this app. It is recorded as an Opening Balance, not a purchase/normal Stock In."
-            )
-            t1, t2 = st.columns(2)
-            t1.download_button(
-                "Download Opening Balance Template", opening_balance_template_bytes(),
-                "opening_balance_template.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True, key="opening_balance_template_dl"
-            )
-            opening_export = query("""SELECT w.name Warehouse,p.sku Product_SKU,v.variant_code Variant,
-                l.lot_number Lot_Number,t.quantity Opening_Quantity,t.tx_date As_Of_Date,t.remarks Remarks
-                FROM stock_transactions t JOIN warehouses w ON w.id=t.warehouse_id
-                JOIN products p ON p.id=t.product_id JOIN product_variants v ON v.id=t.variant_id
-                JOIN inventory_lots l ON l.id=t.lot_id
-                WHERE t.tx_type='IN' AND t.reference_no='OPENING_BALANCE_IMPORT'
-                ORDER BY t.id DESC""")
-            if role != 'Admin':
-                opening_export = opening_export[opening_export['Warehouse'] == warehouse_label]
-            t2.download_button(
-                "Export Opening Balances", excel_bytes(opening_export),
-                "opening_balances.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True, key="opening_balance_export_dl"
-            )
-            uploaded = st.file_uploader(
-                "Upload Opening Balance Excel", type=["xlsx"], key="opening_balance_upload"
-            )
-            if uploaded is not None:
-                try:
-                    df = pd.read_excel(uploaded, dtype=str).fillna('')
-                    required = ['Warehouse', 'Product_SKU', 'Variant', 'Lot_Number',
-                                'Opening_Quantity', 'As_Of_Date', 'Remarks']
-                    if not set(required).issubset(df.columns):
-                        st.error("Missing columns: " + ", ".join(sorted(set(required) - set(df.columns))))
-                    else:
-                        df = df[required]
-                        df = df[df['Product_SKU'].str.strip() != '']
-                        rows, errors, warns = validate_opening_balance_df(
-                            df, scope_wid=assigned_warehouse, is_admin=(role == "Admin")
-                        )
-                        st.markdown("**Opening Balance Preview**")
-                        st.dataframe(df.head(30), hide_index=True, use_container_width=True)
-                        c1, c2, c3 = st.columns(3)
-                        c1.metric("Rows in file", len(df))
-                        c2.metric("Valid rows", len(rows))
-                        c3.metric("Errors", len(errors))
-                        if errors:
-                            st.error(
-                                "Opening Balance import blocked. Fix the errors; no stock has been changed."
-                            )
-                            st.dataframe(pd.DataFrame(errors), hide_index=True, use_container_width=True)
-                        elif not df.empty:
-                            st.warning(
-                                "Opening Balance adds starting stock to the selected lots. "
-                                "A lot with any existing stock transaction is not allowed."
-                            )
-                            confirm = st.checkbox(
-                                "I confirm these quantities are the physical opening stock balances.",
-                                key="opening_balance_confirm"
-                            )
-                            if st.button(
-                                f"Import {len(rows)} Opening Balance Rows",
-                                disabled=not confirm,
-                                key="opening_balance_import_btn", type="primary"
-                            ):
-                                c = conn()
-                                try:
-                                    c.execute("BEGIN IMMEDIATE")
-                                    for row in rows:
-                                        lot_id = inv._get_or_create_lot(
-                                            c, row['wid'], row['pid'], row['vid'], row['lot']
-                                        )
-                                        inv._post(
-                                            c, row['wid'], row['pid'], row['vid'], lot_id, 'IN',
-                                            row['qty'], row['unit'], 'Opening Balance',
-                                            'OPENING_BALANCE_IMPORT',
-                                            "Opening Balance Import" + (
-                                                f" | {row['remarks']}" if row['remarks'] else ""
-                                            ),
-                                            row['day']
-                                        )
-                                        inv._audit(
-                                            c, st.session_state.username, "Excel Opening Balance",
-                                            f"Row {row['row']}; {row['sku']}/{row['variant']}/{row['lot']}; {row['qty']:g}"
-                                        )
-                                    c.commit()
-                                    flash_rerun(
-                                        f"Imported {len(rows)} Opening Balance rows successfully."
-                                    )
-                                except Exception as ex:
-                                    c.rollback()
-                                    st.error(f"Opening Balance import cancelled; no rows saved: {ex}")
-                                finally:
-                                    c.close()
-                except Exception as ex:
-                    st.error(f"Excel error: {ex}")
-
-
-
-
 # ---------- Products ----------
 elif menu=='Products':
     st.subheader('➕ Add Product')
@@ -4077,7 +4541,7 @@ elif menu=='Products':
             unit=d.selectbox('Unit',['PCS','KG','BOX','SET','METER','OTHER'])
             minimum=e.number_input('Minimum Stock',min_value=0,step=1)
             assigned=st.multiselect('Assign Product to Warehouses',list(wmap),default=list(wmap),key='new_product_warehouses')
-            cost=st.number_input('Product Cost (PKR per unit)',min_value=0.0,step=1.0,key='new_product_cost')
+            cost=st.number_input('Unit Value / Rate (PKR per unit) - used to calculate Stock Value',min_value=0.0,step=1.0,key='new_product_cost')
             f,g=st.columns(2)
             first_variant=f.text_input('Variant Number *',placeholder='e.g. L10')
             first_lot=g.text_input('Lot Number *',placeholder='e.g. LOT-001')
@@ -4220,7 +4684,7 @@ elif menu=='Products':
                     type_opts=['IMPORT','TOOLING','LOCAL']
                     new_type=c.selectbox('Product Type',type_opts,index=type_opts.index(str(p['product_type'])) if str(p['product_type']) in type_opts else 0)
                     new_min=d.number_input('Minimum Stock',min_value=0.0,value=float(p['min_stock']),step=1.0)
-                    new_cost=e2.number_input('Product Cost (PKR)',min_value=0.0,value=float(p['unit_cost'] or 0),step=1.0)
+                    new_cost=e2.number_input('Unit Value / Rate (PKR per unit)',min_value=0.0,value=float(p['unit_cost'] or 0),step=1.0)
                     st.caption(f"Unit: {p['unit']} (fixed once a product exists, so existing stock records stay consistent).")
                     update=st.form_submit_button('Update Product Details')
                 if update:
@@ -4228,7 +4692,7 @@ elif menu=='Products':
                     else:
                         try:
                             execute('UPDATE products SET name=?,sku=?,min_stock=?,product_type=?,unit_cost=? WHERE id=?',(new_name.strip(),new_sku.strip(),new_min,new_type,new_cost,pid))
-                            log_action('Product Updated',f"{new_name.strip()} | SKU {new_sku.strip()} | min {new_min:g} | cost {new_cost:g}")
+                            log_action('Product Updated',f"{new_name.strip()} | SKU {new_sku.strip()} | min {new_min:g} | rate {new_cost:g}")
                             flash_rerun('Product details updated.')
                         except Exception as ex: st.error(str(ex))
                 archive_col, confirm_col = st.columns([2,1])
