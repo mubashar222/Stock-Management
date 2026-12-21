@@ -815,9 +815,15 @@ def init_db():
         username TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
         role TEXT NOT NULL,
-        warehouse_id INTEGER
+        warehouse_id INTEGER,
+        active INTEGER NOT NULL DEFAULT 1
     )
     """)
+    # Upgrade existing databases without changing or deleting business records.
+    cur.execute("PRAGMA table_info(users)")
+    user_columns = [r[1] for r in cur.fetchall()]
+    if "active" not in user_columns:
+        cur.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS stock_transactions (
@@ -1008,10 +1014,8 @@ def init_db():
     cur.execute("SELECT id FROM warehouses WHERE name='Lahore Warehouse'")
     lahore_id = cur.fetchone()[0]
 
-    cur.execute("INSERT OR IGNORE INTO users(username,password,role,warehouse_id) VALUES (?,?,?,?)",
-                ("admin", hash_password("admin123"), "Admin", None))
-    cur.execute("INSERT OR IGNORE INTO users(username,password,role,warehouse_id) VALUES (?,?,?,?)",
-                ("lahore", hash_password("1234"), "Warehouse User", lahore_id))
+    # Legacy default users are not created automatically. Existing accounts remain
+    # available until an administrator creates a replacement Admin account.
 
     cur.execute("""
         UPDATE stock_transactions
@@ -2191,44 +2195,18 @@ if not st.session_state.logged_in:
         @keyframes floatLogo { 0%,100% {transform:translateY(0);} 50% {transform:translateY(-7px);} }
         @keyframes ring { 0% {box-shadow:0 0 0 0 rgba(45,181,167,.55);} 70% {box-shadow:0 0 0 20px rgba(45,181,167,0);} 100% {box-shadow:0 0 0 0 rgba(45,181,167,0);} }
         @keyframes cardIn { from {opacity:0; transform:translateY(30px) scale(.97);} to {opacity:1; transform:none;} }
-
-        .stApp {
-            background: linear-gradient(125deg,#1A0F26 0%,#2F1C40 40%,#0E4B52 70%,#1A0F26 100%) !important;
-            background-size: 300% 300% !important;
-            animation: bgShift 18s ease infinite;
-        }
-        .stApp::before, .stApp::after {
-            content:""; position:fixed; border-radius:50%; filter:blur(70px); opacity:.45; pointer-events:none; z-index:0;
-        }
-        .stApp::before { width:420px; height:420px; top:-120px; left:-100px; background:#6B4A8B; animation: orbA 14s ease-in-out infinite; }
-        .stApp::after  { width:380px; height:380px; bottom:-120px; right:-90px; background:#0E8A8C; animation: orbB 16s ease-in-out infinite; }
-        [data-testid="stHeader"], [data-testid="stToolbar"] { display:none !important; }
-        .block-container { padding-top: 7vh !important; position:relative; z-index:1; }
-        /* Login page: skip the generic staggered entrance so the card animates as one unit */
-        .block-container [data-testid="stElementContainer"], .block-container [data-testid="element-container"] { animation:none; }
-
-        .login-brand { text-align:center; margin-bottom:22px; animation: fadeUp .7s cubic-bezier(.2,.7,.2,1) backwards; }
-        .login-logo {
-            width:78px; height:78px; margin:0 auto 16px; border-radius:22px; display:grid; place-items:center; font-size:2.2rem;
-            background:linear-gradient(135deg,#0E8A8C,#2DB5A7);
-            animation: floatLogo 4s ease-in-out infinite, ring 2.6s ease-out infinite;
-        }
-        .login-title {
-            font-size:2rem; font-weight:800; letter-spacing:.06em;
-            background:linear-gradient(90deg,#FFFFFF,#D9C8E6 60%,#5EEAD4);
-            -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; color:transparent;
-        }
-        .login-sub { color:#9FB4CC; font-size:.95rem; margin-top:4px; letter-spacing:.04em; }
-
-        div[data-testid="stForm"] {
-            background: rgba(255,255,255,.96) !important;
-            border: 1px solid rgba(255,255,255,.35) !important;
-            border-radius: 22px !important;
-            padding: 1.6rem 1.5rem 1.4rem !important;
-            box-shadow: 0 30px 70px rgba(0,0,0,.45) !important;
-            animation: cardIn .8s cubic-bezier(.2,.7,.2,1) .15s backwards;
-        }
-        [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p { color:#8FA6BF !important; text-align:center; font-size:.78rem; }
+        .stApp { background: linear-gradient(125deg,#1A0F26 0%,#2F1C40 40%,#0E4B52 70%,#1A0F26 100%) !important; background-size:300% 300% !important; animation:bgShift 18s ease infinite; }
+        .stApp::before,.stApp::after { content:"";position:fixed;border-radius:50%;filter:blur(70px);opacity:.45;pointer-events:none;z-index:0; }
+        .stApp::before { width:420px;height:420px;top:-120px;left:-100px;background:#6B4A8B;animation:orbA 14s ease-in-out infinite; }
+        .stApp::after { width:380px;height:380px;bottom:-120px;right:-90px;background:#0E8A8C;animation:orbB 16s ease-in-out infinite; }
+        [data-testid="stHeader"],[data-testid="stToolbar"] { display:none !important; }
+        .block-container { padding-top:7vh !important;position:relative;z-index:1; }
+        .login-brand { text-align:center;margin-bottom:22px; }
+        .login-logo { width:78px;height:78px;margin:0 auto 16px;border-radius:22px;display:grid;place-items:center;font-size:2.2rem;background:linear-gradient(135deg,#0E8A8C,#2DB5A7);animation:floatLogo 4s ease-in-out infinite,ring 2.6s ease-out infinite; }
+        .login-title { font-size:2rem;font-weight:800;letter-spacing:.06em;background:linear-gradient(90deg,#FFFFFF,#D9C8E6 60%,#5EEAD4);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent; }
+        .login-sub { color:#9FB4CC;font-size:.95rem;margin-top:4px;letter-spacing:.04em; }
+        div[data-testid="stForm"] { background:rgba(255,255,255,.96) !important;border:1px solid rgba(255,255,255,.35) !important;border-radius:22px !important;padding:1.6rem 1.5rem 1.4rem !important;box-shadow:0 30px 70px rgba(0,0,0,.45) !important;animation:cardIn .8s cubic-bezier(.2,.7,.2,1) .15s backwards; }
+        [data-testid="stCaptionContainer"],[data-testid="stCaptionContainer"] p { color:#8FA6BF !important;text-align:center;font-size:.78rem; }
     </style>
     """, unsafe_allow_html=True)
 
@@ -2241,35 +2219,69 @@ if not st.session_state.logged_in:
             unsafe_allow_html=True,
         )
 
-        with st.form("login"):
-            username = st.text_input("Username")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Sign In", use_container_width=True)
+        user_count = int(query("SELECT COUNT(*) AS c FROM users").iloc[0]["c"])
+        if user_count == 0:
+            st.info("Initial setup: create your first Admin account. The old default login accounts are not used.")
+            with st.form("first_admin_setup"):
+                first_username = st.text_input("New Admin Username")
+                first_password = st.text_input("New Admin Password", type="password")
+                first_confirm = st.text_input("Confirm Password", type="password")
+                create_first_admin = st.form_submit_button("Create Admin Account", use_container_width=True)
+            if create_first_admin:
+                clean_first_username = first_username.strip()
+                if not clean_first_username or not first_password:
+                    st.error("Username and password are required.")
+                elif clean_first_username.lower() in ("admin", "lahore"):
+                    st.error("Choose a new username, not one of the old default usernames.")
+                elif len(first_password) < 8 or not any(ch.isalpha() for ch in first_password) or not any(ch.isdigit() for ch in first_password):
+                    st.error("Password must be at least 8 characters and contain at least one letter and one number.")
+                elif first_password != first_confirm:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        execute("INSERT INTO users(username,password,role,warehouse_id,active) VALUES (?,?,?,?,1)",
+                                (clean_first_username, hash_password(first_password), "Admin", None))
+                        st.session_state.logged_in = True
+                        st.session_state.username = clean_first_username
+                        st.session_state.role = "Admin"
+                        st.session_state.warehouse_id = None
+                        st.session_state.default_pw = False
+                        st.success("Admin account created successfully.")
+                        st.rerun()
+                    except sqlite3.IntegrityError:
+                        st.error("That username already exists. Choose another username.")
+        else:
+            with st.form("login"):
+                username = st.text_input("Username")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Sign In", use_container_width=True)
 
-        if submitted:
-            clean_username = username.strip()
-            u = query("SELECT * FROM users WHERE username=?", (clean_username,))
-            if time.time() < st.session_state.get("login_locked_until", 0):
-                st.error("Too many failed attempts. Please wait a minute and try again.")
-            elif not u.empty and verify_password(password, str(u.iloc[0]["password"])):
-                row = u.iloc[0]
-                st.session_state.logged_in = True
-                st.session_state.username = row["username"]
-                st.session_state.role = row["role"]
-                st.session_state.warehouse_id = None if pd.isna(row["warehouse_id"]) else int(row["warehouse_id"])
-                st.session_state.login_error_count = 0
-                st.session_state.default_pw = password in ("admin123", "1234")
-                st.rerun()
-            else:
-                st.session_state.login_error_count = st.session_state.get("login_error_count", 0) + 1
-                st.error("Invalid username or password.")
-                if st.session_state.login_error_count >= 5:
-                    st.session_state.login_locked_until = time.time() + 60
-                    st.session_state.login_error_count = 0
+            if submitted:
+                clean_username = username.strip()
+                u = query("SELECT * FROM users WHERE username=?", (clean_username,))
+                if time.time() < st.session_state.get("login_locked_until", 0):
+                    st.error("Too many failed attempts. Please wait a minute and try again.")
+                elif not u.empty and verify_password(password, str(u.iloc[0]["password"])):
+                    row = u.iloc[0]
+                    if not int(row.get("active", 1)):
+                        st.error("This account is inactive. Contact an Administrator.")
+                    else:
+                        st.session_state.logged_in = True
+                        st.session_state.username = row["username"]
+                        st.session_state.role = row["role"]
+                        st.session_state.warehouse_id = None if pd.isna(row["warehouse_id"]) else int(row["warehouse_id"])
+                        st.session_state.login_error_count = 0
+                        st.session_state.default_pw = clean_username.lower() in ("admin", "lahore")
+                        st.rerun()
+                else:
+                    st.session_state.login_error_count = st.session_state.get("login_error_count", 0) + 1
+                    st.error("Invalid username or password.")
+                    if st.session_state.login_error_count >= 5:
+                        st.session_state.login_locked_until = time.time() + 60
+                        st.session_state.login_error_count = 0
 
         st.caption("Secure access for authorised Shafay Tex team members. Contact your administrator if you need login assistance.")
     st.stop()
-
 
 role = st.session_state.role
 assigned_warehouse = st.session_state.warehouse_id
@@ -4806,7 +4818,7 @@ elif menu == "Warehouses":
 # ---------- Users ----------
 elif menu == "Users":
     st.subheader("👤 Users")
-    st.caption("Create and manage system access. Warehouse Users are restricted to their assigned warehouse.")
+    st.caption("Create and manage system access. Inactive users cannot sign in. Warehouse Users are restricted to their assigned warehouse.")
 
     wh = query("SELECT id,name FROM warehouses ORDER BY name")
     wmap = {r["name"]: int(r["id"]) for _, r in wh.iterrows()}
@@ -4818,10 +4830,7 @@ elif menu == "Users":
         password = c2.text_input("Password", type="password")
         c3, c4 = st.columns(2)
         user_role = c3.selectbox("Role", ["Admin", "Warehouse User"])
-        warehouse_name = c4.selectbox(
-            "Assigned Warehouse",
-            ["All Warehouses"] + list(wmap.keys())
-        )
+        warehouse_name = c4.selectbox("Assigned Warehouse", ["All Warehouses"] + list(wmap.keys()))
         add = st.form_submit_button("Create User", use_container_width=True)
 
     if add:
@@ -4832,14 +4841,26 @@ elif menu == "Users":
             st.error("Password must be at least 8 characters and contain at least one letter and one number.")
         elif user_role == "Warehouse User" and warehouse_name == "All Warehouses":
             st.error("Warehouse User must have an assigned warehouse.")
+        elif user_role == "Admin" and clean_username.lower() in ("admin", "lahore"):
+            st.error("Please create the replacement Admin with a new username, not an old default username.")
         else:
             wid = None if warehouse_name == "All Warehouses" else wmap[warehouse_name]
             try:
-                execute(
-                    "INSERT INTO users(username,password,role,warehouse_id) VALUES (?,?,?,?)",
-                    (clean_username, hash_password(password), user_role, wid)
-                )
+                execute("INSERT INTO users(username,password,role,warehouse_id,active) VALUES (?,?,?,?,1)",
+                        (clean_username, hash_password(password), user_role, wid))
                 log_action("User Created", f"{clean_username} | {user_role} | {warehouse_name}")
+                # Once a replacement Admin is successfully created, remove only the
+                # two known legacy default accounts. All other users and business data stay intact.
+                if user_role == "Admin" and clean_username.lower() not in ("admin", "lahore"):
+                    legacy = query("SELECT username FROM users WHERE LOWER(username) IN ('admin','lahore')")
+                    if not legacy.empty:
+                        execute("DELETE FROM users WHERE LOWER(username) IN ('admin','lahore')")
+                        log_action("Legacy Default Accounts Removed", "Removed old default usernames: admin, lahore after replacement Admin creation")
+                    st.session_state.username = clean_username
+                    st.session_state.role = "Admin"
+                    st.session_state.warehouse_id = None
+                    st.session_state.default_pw = False
+                    flash_rerun("New Admin created. Old default accounts (admin and lahore) have been removed.")
                 flash_rerun("User created successfully.")
             except sqlite3.IntegrityError:
                 st.error("Username already exists.")
@@ -4847,105 +4868,118 @@ elif menu == "Users":
     st.markdown("### User List")
     users = query("""
         SELECT u.id ID,u.username Username,u.role Role,
-               COALESCE(w.name,'All Warehouses') Warehouse
+               COALESCE(w.name,'All Warehouses') Warehouse,
+               COALESCE(u.active,1) Active
         FROM users u
         LEFT JOIN warehouses w ON w.id=u.warehouse_id
         ORDER BY u.username
     """)
+    current_user_df = query("SELECT id FROM users WHERE username=?", (st.session_state.username,))
+    current_uid = int(current_user_df.iloc[0]["id"]) if not current_user_df.empty else None
 
     for _, row in users.iterrows():
         uid = int(row["ID"])
+        is_active = bool(int(row["Active"]))
         with st.container(border=True):
-            c1, c2, c3, c4 = st.columns([2.2, 1.5, 1.8, 1.1])
+            c1, c2, c3, c4, c5 = st.columns([2.0, 1.35, 1.7, 1.0, 1.5])
             c1.markdown(f"**{row['Username']}**")
             c2.write(str(row["Role"]))
             c3.write(str(row["Warehouse"]))
-            action = c4.selectbox(
-                "Action", ["—", "Edit"],
-                key=f"user_action_{uid}",
-                label_visibility="collapsed"
-            )
+            c4.markdown("🟢 Active" if is_active else "🔴 Inactive")
+            action = c5.selectbox("Action", ["—", "Edit", "Deactivate" if is_active else "Activate", "Delete"],
+                                  key=f"user_action_{uid}", label_visibility="collapsed")
 
             if action == "Edit":
                 with st.form(f"edit_user_{uid}"):
                     e1, e2 = st.columns(2)
                     edit_username = e1.text_input("Username", value=str(row["Username"]))
-                    new_password = e2.text_input(
-                        "New Password",
-                        type="password",
-                        placeholder="Leave blank to keep current password"
-                    )
+                    new_password = e2.text_input("New Password", type="password", placeholder="Leave blank to keep current password")
                     e3, e4 = st.columns(2)
                     role_options = ["Admin", "Warehouse User"]
-                    edit_role = e3.selectbox(
-                        "Role",
-                        role_options,
-                        index=role_options.index(str(row["Role"]))
-                    )
-                    edit_wh = e4.selectbox(
-                        "Assigned Warehouse",
-                        ["All Warehouses"] + list(wmap.keys()),
-                        index=(
-                            ["All Warehouses"] + list(wmap.keys())
-                        ).index(str(row["Warehouse"]))
-                        if str(row["Warehouse"]) in (["All Warehouses"] + list(wmap.keys()))
-                        else 0
-                    )
-                    save_user = st.form_submit_button(
-                        "Save User Changes", use_container_width=True
-                    )
-
+                    edit_role = e3.selectbox("Role", role_options, index=role_options.index(str(row["Role"])))
+                    wh_options = ["All Warehouses"] + list(wmap.keys())
+                    edit_wh = e4.selectbox("Assigned Warehouse", wh_options,
+                                           index=wh_options.index(str(row["Warehouse"])) if str(row["Warehouse"]) in wh_options else 0)
+                    save_user = st.form_submit_button("Save User Changes", use_container_width=True)
                 if save_user:
-                    clean_username = edit_username.strip()
-                    if not clean_username:
+                    clean_edit_username = edit_username.strip()
+                    if not clean_edit_username:
                         st.error("Username is required.")
                     elif edit_role == "Warehouse User" and edit_wh == "All Warehouses":
                         st.error("Warehouse User must have an assigned warehouse.")
-                    elif uid == int(query(
-                        "SELECT id FROM users WHERE username=?",
-                        (st.session_state.username,)
-                    ).iloc[0,0]) and edit_role != "Admin":
+                    elif uid == current_uid and edit_role != "Admin":
                         st.error("You cannot remove Admin access from your current account.")
+                    elif uid == current_uid and clean_edit_username != st.session_state.username:
+                        st.error("You cannot rename the account currently signed in. Sign in with the replacement account first.")
                     elif new_password.strip() and not valid_password(new_password.strip()):
                         st.error("New password must be at least 8 characters and contain at least one letter and one number.")
+                    elif clean_edit_username.lower() in ("admin", "lahore") and clean_edit_username.lower() != str(row["Username"]).lower():
+                        st.error("The old default usernames are reserved for removal; choose a new username.")
                     else:
                         new_wid = None if edit_wh == "All Warehouses" else wmap[edit_wh]
                         try:
                             if new_password.strip():
-                                execute("""
-                                    UPDATE users
-                                    SET username=?, password=?, role=?, warehouse_id=?
-                                    WHERE id=?
-                                """, (
-                                    clean_username, hash_password(new_password.strip()),
-                                    edit_role, new_wid, uid
-                                ))
+                                execute("UPDATE users SET username=?,password=?,role=?,warehouse_id=? WHERE id=?",
+                                        (clean_edit_username, hash_password(new_password.strip()), edit_role, new_wid, uid))
                             else:
-                                execute("""
-                                    UPDATE users
-                                    SET username=?, role=?, warehouse_id=?
-                                    WHERE id=?
-                                """, (
-                                    clean_username, edit_role, new_wid, uid
-                                ))
-                            log_action("User Updated", f"{clean_username} | {edit_role} | {edit_wh}" + (" | password changed" if new_password.strip() else ""))
-                            st.success("User updated successfully.")
-                            if uid == int(query(
-                                "SELECT id FROM users WHERE username=?",
-                                (st.session_state.username,)
-                            ).iloc[0,0]):
-                                st.session_state.username = clean_username
+                                execute("UPDATE users SET username=?,role=?,warehouse_id=? WHERE id=?",
+                                        (clean_edit_username, edit_role, new_wid, uid))
+                            log_action("User Updated", f"{clean_edit_username} | {edit_role} | {edit_wh}" + (" | password changed" if new_password.strip() else ""))
+                            if uid == current_uid:
+                                st.session_state.username = clean_edit_username
                                 st.session_state.role = edit_role
                                 st.session_state.warehouse_id = new_wid
-                            st.rerun()
+                            flash_rerun("User updated successfully.")
                         except sqlite3.IntegrityError:
                             st.error("Username already exists.")
+
+            elif action == "Deactivate":
+                if uid == current_uid:
+                    st.error("You cannot deactivate the account currently signed in.")
+                elif str(row["Role"]) == "Admin":
+                    active_admins = int(query("SELECT COUNT(*) c FROM users WHERE role='Admin' AND active=1").iloc[0]["c"])
+                    if active_admins <= 1:
+                        st.error("You cannot deactivate the last active Admin account.")
+                    else:
+                        if st.button(f"Confirm Deactivate {row['Username']}", key=f"confirm_deactivate_{uid}"):
+                            execute("UPDATE users SET active=0 WHERE id=?", (uid,))
+                            log_action("User Deactivated", str(row["Username"]))
+                            flash_rerun("User deactivated. They can no longer sign in.")
+                else:
+                    if st.button(f"Confirm Deactivate {row['Username']}", key=f"confirm_deactivate_{uid}"):
+                        execute("UPDATE users SET active=0 WHERE id=?", (uid,))
+                        log_action("User Deactivated", str(row["Username"]))
+                        flash_rerun("User deactivated. They can no longer sign in.")
+
+            elif action == "Activate":
+                if st.button(f"Confirm Activate {row['Username']}", key=f"confirm_activate_{uid}"):
+                    execute("UPDATE users SET active=1 WHERE id=?", (uid,))
+                    log_action("User Activated", str(row["Username"]))
+                    flash_rerun("User activated successfully.")
+
+            elif action == "Delete":
+                if uid == current_uid:
+                    st.error("You cannot delete the account currently signed in.")
+                elif str(row["Role"]) == "Admin" and is_active:
+                    active_admins = int(query("SELECT COUNT(*) c FROM users WHERE role='Admin' AND active=1").iloc[0]["c"])
+                    if active_admins <= 1:
+                        st.error("You cannot delete the last active Admin account.")
+                    elif st.button(f"Confirm Delete {row['Username']}", key=f"confirm_delete_{uid}"):
+                        execute("DELETE FROM users WHERE id=?", (uid,))
+                        log_action("User Deleted", str(row["Username"]))
+                        flash_rerun("User deleted successfully.")
+                elif st.button(f"Confirm Delete {row['Username']}", key=f"confirm_delete_{uid}"):
+                    execute("DELETE FROM users WHERE id=?", (uid,))
+                    log_action("User Deleted", str(row["Username"]))
+                    flash_rerun("User deleted successfully.")
 
     st.markdown("### Access Summary")
     access = query("""
         SELECT role Role,
                COUNT(*) Users,
-               SUM(CASE WHEN warehouse_id IS NULL THEN 1 ELSE 0 END) All_Warehouses_Access
+               SUM(CASE WHEN warehouse_id IS NULL THEN 1 ELSE 0 END) All_Warehouses_Access,
+               SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) Active_Users,
+               SUM(CASE WHEN active=0 THEN 1 ELSE 0 END) Inactive_Users
         FROM users
         GROUP BY role
         ORDER BY role
