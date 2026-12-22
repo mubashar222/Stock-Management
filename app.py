@@ -4542,6 +4542,147 @@ elif menu=='Products':
     whs=query('SELECT id,name FROM warehouses ORDER BY name')
     wmap={str(r['name']):int(r['id']) for _,r in whs.iterrows()}
 
+    # ---------- Bulk Product Import (Excel) ----------
+    st.markdown("### 📥 Bulk Add Products with Excel")
+    st.caption("Download the template, enter one product per row, and upload it. This creates the product, first variant, first lot and warehouse assignments. It does NOT post stock quantity; use Stock In to receive stock.")
+    product_cols = ["Product_Name","Product_SKU","Product_Type","Unit","Minimum_Stock","Unit_Value_PKR","Variant_Number","Lot_Number","Lot_Warehouse","Assigned_Warehouses"]
+    template_buffer = io.BytesIO()
+    with pd.ExcelWriter(template_buffer, engine="openpyxl") as writer:
+        pd.DataFrame(columns=product_cols).to_excel(writer,index=False,sheet_name="Products")
+        pd.DataFrame({
+            "Column": product_cols,
+            "Instructions": [
+                "Required: full product name","Required: unique SKU/code",
+                "IMPORT, TOOLING or LOCAL","PCS, KG, BOX, SET, METER or OTHER",
+                "Optional: minimum stock number","Optional: unit value/rate in PKR",
+                "Required: first variant code","Required: first lot/batch number",
+                "Required: exact warehouse name for this lot",
+                "Required: warehouse names separated by commas, using exact names from app"
+            ]
+        }).to_excel(writer,index=False,sheet_name="Instructions")
+        ws=writer.sheets["Products"]; ws.freeze_panes="A2"; ws.auto_filter.ref=ws.dimensions
+        # Dropdown selections for product type and unit (rows 2 to 1000)
+        unit_dv = DataValidation(type="list", formula1='"PCS,KG,BOX,SET,METER,OTHER"', allow_blank=False)
+        unit_dv.error = "Please select a unit from the dropdown list."
+        unit_dv.errorTitle = "Invalid Unit"
+        unit_dv.prompt = "Select the product unit."
+        unit_dv.promptTitle = "Unit"
+        unit_dv.showErrorMessage = True
+        unit_dv.showInputMessage = True
+        ws.add_data_validation(unit_dv); unit_dv.add("D2:D1000")
+        type_dv = DataValidation(type="list", formula1='"IMPORT,TOOLING,LOCAL"', allow_blank=False)
+        type_dv.error = "Please select IMPORT, TOOLING or LOCAL."
+        type_dv.showErrorMessage = True
+        ws.add_data_validation(type_dv); type_dv.add("C2:C1000")
+        for col in ws.columns: ws.column_dimensions[col[0].column_letter].width=24
+        writer.sheets["Instructions"].column_dimensions["A"].width=25
+        writer.sheets["Instructions"].column_dimensions["B"].width=90
+    st.download_button("⬇️ Download Product Excel Template",template_buffer.getvalue(),
+        "product_import_template.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="product_excel_template_download",use_container_width=True)
+
+    product_upload=st.file_uploader("Upload completed Product Excel file",type=["xlsx"],key="bulk_product_excel_upload")
+    if product_upload is not None:
+        try:
+            pdf=pd.read_excel(product_upload,sheet_name="Products",dtype=str).fillna("")
+            missing=[x for x in product_cols if x not in pdf.columns]
+            if missing:
+                st.error("Missing Excel columns: "+", ".join(missing))
+            else:
+                pdf=pdf[product_cols]
+                pdf=pdf[pdf["Product_SKU"].astype(str).str.strip().ne("")].copy()
+                st.markdown("#### Import Preview")
+                st.dataframe(pdf.head(100),hide_index=True,use_container_width=True)
+                st.caption(f"{len(pdf)} product row(s) detected.")
+                if pdf.empty:
+                    st.info("Enter product data in the template before uploading.")
+                elif st.button(f"Validate {len(pdf)} Product Row(s)",key="validate_bulk_products"):
+                    prepared=[]; errors=[]; seen=set()
+                    valid_types={"IMPORT","TOOLING","LOCAL"}
+                    valid_units={"PCS","KG","BOX","SET","METER","OTHER"}
+                    warehouse_names=list(wmap)
+                    for excel_row,(_,r) in enumerate(pdf.iterrows(),start=2):
+                        name=str(r["Product_Name"]).strip(); sku=str(r["Product_SKU"]).strip()
+                        ptype=str(r["Product_Type"]).strip().upper(); unit=str(r["Unit"]).strip().upper()
+                        variant=str(r["Variant_Number"]).strip().upper(); lot=str(r["Lot_Number"]).strip().upper()
+                        lot_name=str(r["Lot_Warehouse"]).strip()
+                        assigned_raw=str(r["Assigned_Warehouses"]).strip()
+                        row_errors=[]
+                        if not name: row_errors.append("Product_Name is required.")
+                        if not sku: row_errors.append("Product_SKU is required.")
+                        if ptype not in valid_types: row_errors.append("Product_Type must be IMPORT, TOOLING or LOCAL.")
+                        if unit not in valid_units: row_errors.append("Unit must be PCS, KG, BOX, SET, METER or OTHER.")
+                        if not variant: row_errors.append("Variant_Number is required.")
+                        if not lot: row_errors.append("Lot_Number is required.")
+                        assigned=[]
+                        for raw in [x.strip() for x in assigned_raw.split(",") if x.strip()]:
+                            match=next((n for n in warehouse_names if n.casefold()==raw.casefold()),None)
+                            if match is None: row_errors.append(f"Unknown assigned warehouse: {raw}")
+                            elif match not in assigned: assigned.append(match)
+                        if not assigned: row_errors.append("Assigned_Warehouses is required.")
+                        lot_wh=next((n for n in warehouse_names if n.casefold()==lot_name.casefold()),None)
+                        if lot_wh is None: row_errors.append(f"Lot_Warehouse '{lot_name}' does not exist.")
+                        elif lot_wh not in assigned: row_errors.append("Lot_Warehouse must also be in Assigned_Warehouses.")
+                        try:
+                            minimum=float(str(r["Minimum_Stock"]).strip() or 0)
+                            if minimum<0: raise ValueError
+                        except Exception:
+                            minimum=0; row_errors.append("Minimum_Stock must be zero or a positive number.")
+                        try:
+                            unit_value=float(str(r["Unit_Value_PKR"]).replace(",","").strip() or 0)
+                            if unit_value<0: raise ValueError
+                        except Exception:
+                            unit_value=0; row_errors.append("Unit_Value_PKR must be zero or a positive number.")
+                        if sku.casefold() in seen: row_errors.append("Duplicate SKU in this Excel file.")
+                        seen.add(sku.casefold())
+                        if sku and not query("SELECT id FROM products WHERE sku=? COLLATE NOCASE",(sku,)).empty:
+                            row_errors.append(f"SKU '{sku}' already exists in the app.")
+                        prepared.append({"name":name,"sku":sku,"ptype":ptype,"unit":unit,
+                            "variant":variant,"lot":lot,"lot_wh":lot_wh,"assigned":assigned,
+                            "minimum":minimum,"unit_value":unit_value})
+                        for e in row_errors: errors.append({"Excel Row":excel_row,"SKU":sku,"Error":e})
+                    st.session_state["bulk_products_ready"]=prepared if not errors else []
+                    st.session_state["bulk_products_errors"]=errors
+                    st.session_state["bulk_products_upload_hash"]=hashlib.sha256(product_upload.getvalue()).hexdigest()
+                    if errors:
+                        st.error(f"Import blocked: {len(errors)} issue(s). Correct the Excel file and upload again.")
+                        st.dataframe(pd.DataFrame(errors),hide_index=True,use_container_width=True)
+                    else:
+                        st.success(f"Validation successful. {len(prepared)} product(s) ready.")
+        except Exception as ex:
+            st.error(f"Could not read Excel file: {ex}")
+
+    ready=st.session_state.get("bulk_products_ready",[])
+    errors=st.session_state.get("bulk_products_errors",[])
+    current_upload_hash = hashlib.sha256(product_upload.getvalue()).hexdigest() if product_upload is not None else ""
+    if product_upload is not None and ready and not errors and st.session_state.get("bulk_products_upload_hash") == current_upload_hash:
+        st.warning("Confirming creates product master records, first variants, lot numbers and warehouse assignments. It does not add stock quantity.")
+        if st.button(f"✅ Confirm & Import {len(ready)} Product(s)",type="primary",key="confirm_bulk_products",use_container_width=True):
+            db=conn()
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                for item in ready:
+                    cur=db.execute("INSERT INTO products(name,sku,product_type,unit,min_stock,unit_cost,active) VALUES (?,?,?,?,?,?,1)",
+                        (item["name"],item["sku"],item["ptype"],item["unit"],item["minimum"],item["unit_value"]))
+                    pid=int(cur.lastrowid)
+                    vcur=db.execute("INSERT INTO product_variants(product_id,variant_code) VALUES (?,?)",(pid,item["variant"]))
+                    vid=int(vcur.lastrowid)
+                    for wh_name in item["assigned"]:
+                        db.execute("INSERT OR IGNORE INTO warehouse_products(warehouse_id,product_id,active) VALUES (?,?,1)",(wmap[wh_name],pid))
+                    db.execute("INSERT INTO inventory_lots(warehouse_id,product_id,variant_id,lot_number) VALUES (?,?,?,?)",
+                        (wmap[item["lot_wh"]],pid,vid,item["lot"]))
+                db.commit()
+                log_action("Bulk Products Imported",f"{len(ready)} products imported from Excel.")
+                st.session_state.pop("bulk_products_ready",None); st.session_state.pop("bulk_products_errors",None)
+                st.success(f"Successfully imported {len(ready)} product(s).")
+                st.rerun()
+            except Exception as ex:
+                db.rollback(); st.error(f"Import failed; no products were saved: {ex}")
+            finally:
+                db.close()
+
+
     # Compact creation panel: product details, first variant and first lot in one short form.
     with st.container(border=True):
         with st.form('new_main_product',clear_on_submit=True):
@@ -4985,4 +5126,3 @@ elif menu == "Users":
         ORDER BY role
     """)
     st.dataframe(access, use_container_width=True, hide_index=True)
-
