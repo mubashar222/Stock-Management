@@ -1663,7 +1663,7 @@ def stock_in_template_bytes():
         ws.add_data_validation(dv)
         dv.add("A2:A1000")
 
-    type_dv = DataValidation(type="list", formula1='"IMPORT,TOOLING,LOCAL"',
+    type_dv = DataValidation(type="list", formula1='"IMPORT,TOLLING,LOCAL"',
                              allow_blank=False, showErrorMessage=True)
     unit_dv = DataValidation(type="list", formula1='"PCS,KG,BOX,SET,METER,OTHER"',
                              allow_blank=False, showErrorMessage=True)
@@ -1701,7 +1701,7 @@ def stock_in_template_bytes():
         "If the Variant is new for that product, the app will create it automatically.",
         "Supplier is free text. If the supplier is new, the app will create the supplier automatically.",
         "Warehouse must already exist in the app. Warehouse names can be selected from the dropdown.",
-        "Product_Type must be IMPORT, TOOLING or LOCAL. Unit must be PCS, KG, BOX, SET, METER or OTHER.",
+        "Product_Type must be IMPORT, TOLLING or LOCAL. Unit must be PCS, KG, BOX, SET, METER or OTHER.",
         "Rate_Per_Unit = purchase price of ONE unit in PKR. If Unit is KG enter the price per KG, if PCS the price per piece, and so on.",
         "Total_Value (last column) is calculated automatically as Quantity x Rate_Per_Unit. Do not type in it.",
         "Rate_Per_Unit is optional. Leave it blank (or 0) to keep the product's current rate; stock is then valued at that rate.",
@@ -1917,8 +1917,8 @@ def validate_stock_in_df(df, scope_wid=None, is_admin=True):
                 if not value:
                     problems.append((label, "Required value is missing."))
 
-            if ptype and ptype not in ("IMPORT", "TOOLING", "LOCAL"):
-                problems.append(("Product_Type", "Use IMPORT, TOOLING or LOCAL."))
+            if ptype and ptype not in ("IMPORT", "TOLLING", "LOCAL"):
+                problems.append(("Product_Type", "Use IMPORT, TOLLING or LOCAL."))
             if unit and unit not in ("PCS", "KG", "BOX", "SET", "METER", "OTHER"):
                 problems.append(("Unit", "Use PCS, KG, BOX, SET, METER or OTHER."))
 
@@ -2421,7 +2421,7 @@ def style_status(df):
         return df
 
 # ---------- Dashboard display helpers (visual only) ----------
-TYPE_COLORS = {"IMPORT": "#0E8A8C", "TOOLING": "#E0A030", "LOCAL": "#6B4A8B"}
+TYPE_COLORS = {"IMPORT": "#0E8A8C", "TOLLING": "#E0A030", "LOCAL": "#6B4A8B"}
 
 def type_color(name):
     return TYPE_COLORS.get(str(name).upper(), "#4F7CCB")
@@ -3811,7 +3811,7 @@ elif menu == "Stock History":
 
     hc1, hc2, hc3, hc4 = st.columns(4)
     movement_filter = hc1.selectbox("Movement", ["All", "IN", "OUT"])
-    type_filter = hc2.selectbox("Product Type", ["All", "IMPORT", "TOOLING", "LOCAL"])
+    type_filter = hc2.selectbox("Product Type", ["All", "IMPORT", "TOLLING", "LOCAL"])
     search_text = hc3.text_input("Search Product / Lot Number")
 
     wh_filter = "All Warehouses"
@@ -4553,7 +4553,7 @@ elif menu=='Products':
             "Column": product_cols,
             "Instructions": [
                 "Required: full product name","Required: unique SKU/code",
-                "IMPORT, TOOLING or LOCAL","PCS, KG, BOX, SET, METER or OTHER",
+                "IMPORT, TOLLING or LOCAL","PCS, KG, BOX, SET, METER or OTHER",
                 "Optional: minimum stock number","Optional: unit value/rate in PKR",
                 "Required: first variant code","Required: first lot/batch number",
                 "Required: exact warehouse name for this lot",
@@ -4570,8 +4570,8 @@ elif menu=='Products':
         unit_dv.showErrorMessage = True
         unit_dv.showInputMessage = True
         ws.add_data_validation(unit_dv); unit_dv.add("D2:D1000")
-        type_dv = DataValidation(type="list", formula1='"IMPORT,TOOLING,LOCAL"', allow_blank=False)
-        type_dv.error = "Please select IMPORT, TOOLING or LOCAL."
+        type_dv = DataValidation(type="list", formula1='"IMPORT,TOLLING,LOCAL"', allow_blank=False)
+        type_dv.error = "Please select IMPORT, TOLLING or LOCAL."
         type_dv.showErrorMessage = True
         ws.add_data_validation(type_dv); type_dv.add("C2:C1000")
         for col in ws.columns: ws.column_dimensions[col[0].column_letter].width=24
@@ -4599,7 +4599,7 @@ elif menu=='Products':
                     st.info("Enter product data in the template before uploading.")
                 elif st.button(f"Validate {len(pdf)} Product Row(s)",key="validate_bulk_products"):
                     prepared=[]; errors=[]; seen=set()
-                    valid_types={"IMPORT","TOOLING","LOCAL"}
+                    valid_types={"IMPORT","TOLLING","LOCAL"}
                     valid_units={"PCS","KG","BOX","SET","METER","OTHER"}
                     warehouse_names=list(wmap)
                     for excel_row,(_,r) in enumerate(pdf.iterrows(),start=2):
@@ -4611,7 +4611,7 @@ elif menu=='Products':
                         row_errors=[]
                         if not name: row_errors.append("Product_Name is required.")
                         if not sku: row_errors.append("Product_SKU is required.")
-                        if ptype not in valid_types: row_errors.append("Product_Type must be IMPORT, TOOLING or LOCAL.")
+                        if ptype not in valid_types: row_errors.append("Product_Type must be IMPORT, TOLLING or LOCAL.")
                         if unit not in valid_units: row_errors.append("Unit must be PCS, KG, BOX, SET, METER or OTHER.")
                         if not variant: row_errors.append("Variant_Number is required.")
                         if not lot: row_errors.append("Lot_Number is required.")
@@ -4690,7 +4690,7 @@ elif menu=='Products':
             name=a.text_input('Main Product Name *',placeholder='e.g. LPG')
             sku=b.text_input('Product SKU *',placeholder='e.g. 0290')
             c,d,e=st.columns(3)
-            ptype=c.selectbox('Product Type',['IMPORT','TOOLING','LOCAL'])
+            ptype=c.selectbox('Product Type',['IMPORT','TOLLING','LOCAL'])
             unit=d.selectbox('Unit',['PCS','KG','BOX','SET','METER','OTHER'])
             minimum=e.number_input('Minimum Stock',min_value=0,step=1)
             assigned=st.multiselect('Assign Product to Warehouses',list(wmap),default=list(wmap),key='new_product_warehouses')
@@ -4834,7 +4834,7 @@ elif menu=='Products':
                     new_name=a.text_input('Product Name',value=str(p['name']))
                     new_sku=b.text_input('SKU',value=str(p['sku']))
                     c,d,e2=st.columns(3)
-                    type_opts=['IMPORT','TOOLING','LOCAL']
+                    type_opts=['IMPORT','TOLLING','LOCAL']
                     new_type=c.selectbox('Product Type',type_opts,index=type_opts.index(str(p['product_type'])) if str(p['product_type']) in type_opts else 0)
                     new_min=d.number_input('Minimum Stock',min_value=0.0,value=float(p['min_stock']),step=1.0)
                     new_cost=e2.number_input('Unit Value / Rate (PKR per unit)',min_value=0.0,value=float(p['unit_cost'] or 0),step=1.0)
