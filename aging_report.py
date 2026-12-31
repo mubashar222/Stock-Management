@@ -94,11 +94,15 @@ def render(role, lot_stock, cquery, report_downloads):
                      column_config={"Quantity": st.column_config.NumberColumn(format="%.2f")})
         report_downloads(detail, "stock_aging_detail", "ag_detail")
     with summary_tab:
-        summary = df.pivot_table(index=["Product", "SKU", "Unit"], columns="Aging",
-                                 values="Quantity", aggfunc="sum", fill_value=0)
-        summary = summary.reindex(columns=BUCKETS, fill_value=0)
-        summary["Total"] = summary.sum(axis=1)
+        index = ["Product", "SKU", "Unit"]
+        summary = df.groupby(index, sort=True).size().to_frame().drop(columns=0)
+        for bucket in BUCKETS:
+            part = df[df["Aging"] == bucket].groupby(index)[["Quantity", "Value (PKR)"]].sum()
+            for metric in ["Quantity", "Value (PKR)"]:
+                summary[f"{bucket} | {metric}"] = part[metric].reindex(summary.index, fill_value=0)
+        totals = df.groupby(index)[["Quantity", "Value (PKR)"]].sum()
+        summary["Total Quantity"] = totals["Quantity"]
+        summary["Total Value (PKR)"] = totals["Value (PKR)"]
         summary = summary.reset_index()
-        summary.columns.name = None
         st.dataframe(summary, hide_index=True, use_container_width=True)
         report_downloads(summary, "stock_aging_summary", "ag_summary")
