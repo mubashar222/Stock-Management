@@ -3,6 +3,8 @@ import sqlite3
 import os
 from pathlib import Path
 import inventory_core as inv
+import aging_report
+import product_requests
 import hashlib
 import html
 import io
@@ -2297,6 +2299,8 @@ def _goto(page):
     st.session_state["nav_menu"] = page
 
 _NAV_ICONS = {
+    "Aging Report": "<circle cx='12' cy='12' r='9'/><path d='M12 7v5l3 2'/>",
+    "Product Requests": "<rect x='4' y='4' width='16' height='16' rx='2'/><path d='M12 8v8M8 12h8'/>",
     "Stock Report": "<path d='M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z'/><path d='M14 2v6h6'/><path d='M8 18v-4'/><path d='M12 18v-6'/><path d='M16 18v-2'/>",
     "Alerts": "<path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/>",
     "Dashboard": "<rect width='7' height='9' x='3' y='3' rx='1'/><rect width='7' height='5' x='14' y='3' rx='1'/><rect width='7' height='9' x='14' y='12' rx='1'/><rect width='7' height='5' x='3' y='16' rx='1'/>",
@@ -2315,6 +2319,7 @@ _NAV_ICONS = {
     "Audit Log": "<path d='M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z'/><path d='m9 12 2 2 4-4'/>",
 }
 _NAV_GROUPS = {
+    "Aging Report": 2, "Product Requests": 2,
     "Dashboard": 0,
     "Stock In": 1, "Stock Out": 1, "Stock Transfer": 1, "Stock Adjustment": 1, "Stock History": 1,
     "Stock Report": 2, "Alerts": 2, "Petty Cash": 2, "Customers": 2, "Suppliers": 2, "Reports": 2,
@@ -2323,11 +2328,11 @@ _NAV_GROUPS = {
 
 if role == "Admin":
     nav_items = ["Dashboard", "Stock In", "Stock Out", "Stock Transfer", "Stock Adjustment",
-                 "Stock History", "Stock Report", "Petty Cash", "Customers", "Suppliers", "Reports",
+                 "Stock History", "Stock Report", "Aging Report", "Product Requests", "Petty Cash", "Customers", "Suppliers", "Reports",
                  "Products", "Warehouses", "Users", "Audit Log"]
 else:
     nav_items = ["Dashboard", "Stock In", "Stock Out", "Stock Transfer",
-                 "Stock History", "Stock Report", "Petty Cash", "Reports"]
+                 "Stock History", "Stock Report", "Aging Report", "Product Requests", "Petty Cash", "Reports"]
 
 _nav_css = []
 for _i, _item in enumerate(nav_items, start=1):
@@ -3234,6 +3239,12 @@ if menu == "Dashboard":
 
 
 # ---------- Stock Report ----------
+elif menu == "Aging Report":
+    aging_report.render(role, lot_stock, cquery, report_downloads)
+
+elif menu == "Product Requests":
+    product_requests.render(DB, role, st.session_state.username, assigned_warehouse, calc_wavg_rate)
+
 elif menu == "Stock Report":
     st.subheader("📊 Stock Report")
     st.caption("Available quantity for every Warehouse + Product + Variant + Lot. Variants and lots are never merged.")
@@ -3371,6 +3382,12 @@ elif menu == "Stock Report":
                             st.error("Import blocked. Fix all errors; no stock has been saved.")
                             st.dataframe(pd.DataFrame(import_errors), hide_index=True, use_container_width=True)
                         else:
+                            if role != "Admin":
+                                new_rows = [x for x in import_rows if x["pid"] is None]
+                                if new_rows:
+                                    product_requests.send_rows_button(DB, new_rows, st.session_state.username)
+                                    import_rows = [x for x in import_rows if x["pid"] is not None]
+                                    st.info("Only existing product rows can be imported directly. New products require Admin approval.")
                             proceed = True
                             if import_warnings:
                                 st.warning("Possible duplicate stock rows found. Review before importing.")
