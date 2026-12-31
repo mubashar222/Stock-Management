@@ -1,10 +1,10 @@
-"""Stock Aging report (FIFO: pehle aaya hua maal pehle nikalta hai)."""
+"""Stock aging report using FIFO."""
 from datetime import date
 
 import pandas as pd
 import streamlit as st
 
-BUCKETS = ["1 to 30 days", "31 to 60 days", "61 to 90 days", "91 to 180 days", "181+ days"]
+BUCKETS = ["0-30 days", "31-60 days", "61-90 days", "91-180 days", "181+ days"]
 
 
 def bucket_of(days):
@@ -46,14 +46,14 @@ def aging_layers(lots, receipts, today=None):
 
 def render(role, lot_stock, cquery, report_downloads):
     st.subheader("⏳ Stock Aging")
-    st.caption("Kaunsa product kab aaya, kitne din ho gaye aur kitni quantity abhi baqi hai.")
+    st.caption("Receipt dates, inventory age and remaining quantities by lot.")
 
     lots = lot_stock(None)                               # warehouse user ko sirf apna warehouse
     receipts = cquery("SELECT lot_id, tx_date, quantity FROM stock_transactions "
                       "WHERE tx_type='IN' AND lot_id IS NOT NULL ORDER BY tx_date DESC, id DESC")
     df = aging_layers(lots, receipts)
     if df.empty:
-        st.info("Abhi koi stock mojood nahi. Stock In karne ke baad aging yahan nazar aayegi.")
+        st.info("No stock available. Record a receipt to view inventory aging.")
         return
 
     with st.container(border=True):
@@ -84,7 +84,7 @@ def render(role, lot_stock, cquery, report_downloads):
     if f_age != "All":
         df = df[df["Aging"] == f_age]
     if df.empty:
-        st.info("Is filter mein koi stock nahi.")
+        st.info("No stock matches these filters.")
         return
 
     detail_tab, summary_tab = st.tabs(["Detail (date-wise)", "Product-wise summary"])

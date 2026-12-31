@@ -30,11 +30,11 @@ def submit(db_path, items, user):
         with c:
             for x in items:
                 if c.execute("SELECT 1 FROM products WHERE sku=? COLLATE NOCASE", (x["sku"],)).fetchone():
-                    raise ValueError(f"SKU {x['sku']} pehle se mojood hai.")
+                    raise ValueError(f"SKU {x['sku']} already exists.")
                 if c.execute("""SELECT 1 FROM product_requests WHERE status='PENDING' AND wid=?
                         AND sku=? COLLATE NOCASE AND variant=? COLLATE NOCASE AND lot=? COLLATE NOCASE""",
                              (x["wid"], x["sku"], x["variant"], x["lot"])).fetchone():
-                    raise ValueError(f"SKU {x['sku']} / lot {x['lot']} ki request pehle se pending hai.")
+                    raise ValueError(f"SKU {x['sku']} / lot {x['lot']} already has a pending request.")
                 c.execute(f"INSERT INTO product_requests({','.join(FIELDS)},requested_by) "
                           f"VALUES ({','.join('?' * (len(FIELDS) + 1))})",
                           [x.get(f) for f in FIELDS] + [user])
@@ -52,7 +52,7 @@ def pending_count(db_path):
 
 def send_rows_button(db_path, rows, user):
     """Excel upload mein jo products naye hain unko Admin approval ke liye bhejta hai."""
-    st.warning(f"{len(rows)} row(s) naye products ki hain. Yeh Admin approval ke baad add hongi.")
+    st.warning(f"{len(rows)} row(s) contain new products. These will be added after Admin approval.")
     st.dataframe(pd.DataFrame(rows)[["sku", "name", "variant", "lot", "qty"]], hide_index=True)
     if st.button(f"Send {len(rows)} new product row(s) to Admin", key="pr_send_excel", type="primary"):
         try:
@@ -60,7 +60,7 @@ def send_rows_button(db_path, rows, user):
         except ValueError as e:
             st.error(str(e))
         else:
-            st.success("Request Admin ko bhej di gayi.")
+            st.success("Request submitted for Admin approval.")
 
 
 def approve(db_path, request_id, admin, calc_rate):
@@ -70,14 +70,14 @@ def approve(db_path, request_id, admin, calc_rate):
         row = c.execute(f"SELECT {','.join(FIELDS)},status FROM product_requests WHERE id=?",
                         (request_id,)).fetchone()
         if not row or row[-1] != "PENDING":
-            raise ValueError("Yeh request pending nahi hai.")
+            raise ValueError("This request is not pending.")
         x = dict(zip(FIELDS, row))
 
         p = c.execute("SELECT id,name,unit,active FROM products WHERE sku=? COLLATE NOCASE",
                       (x["sku"],)).fetchone()
         if p:   # isi SKU ki doosri variant/lot row pehle approve ho chuki ho
             if p[1].casefold() != x["name"].casefold() or p[2] != x["unit"] or not p[3]:
-                raise ValueError("Yeh SKU kisi aur ya archived product ka hai. Request reject karein.")
+                raise ValueError("This SKU belongs to another or archived product. Reject the request.")
             pid = p[0]
         else:
             pid = c.execute("INSERT INTO products(name,sku,product_type,unit,min_stock,unit_cost,active) "
@@ -149,21 +149,22 @@ def render(db_path, role, user, warehouse_id, calc_rate):
             qty = h.number_input("Quantity (optional)", min_value=0.0, step=1.0)
             rate = i.number_input("Rate per unit, PKR (optional)", min_value=0.0, step=1.0)
             supplier = j.text_input("Supplier (optional)")
+            received = st.date_input("Received Date", value=date.today(), max_value=date.today())
             send = st.form_submit_button("Submit for Admin Approval", use_container_width=True)
         if send:
             if not all(t.strip() for t in (name, sku, variant, lot)):
-                st.error("Name, SKU, Variant aur Lot zaroori hain.")
+                st.error("Name, SKU, variant and lot are required.")
             else:
                 item = dict(name=name.strip(), sku=sku.strip(), ptype=ptype, unit=unit, min_stock=minimum,
                             rate=rate, variant=variant.strip().upper(), lot=lot.strip().upper(),
                             wid=warehouse_id, qty=qty, supplier=supplier.strip(),
-                            day=date.today().isoformat(), remarks="")
+                            day=received.isoformat(), remarks="")
                 try:
                     submit(db_path, [item], user)
                 except ValueError as e:
                     st.error(str(e))
                 else:
-                    st.success("Request Admin ko bhej di gayi.")
+                    st.success("Request submitted for Admin approval.")
 
     c = _connect(db_path)
     df = pd.read_sql_query("""SELECT r.id ID, r.status Status, r.requested_by Requested_By, w.name Warehouse,
@@ -179,15 +180,15 @@ def render(db_path, role, user, warehouse_id, calc_rate):
     if role != "Admin" or pending.empty:
         return
     st.markdown("#### Approval")
-    picks = st.multiselect("Requests select karein", pending["ID"].tolist(),
+    picks = st.multiselect("Select requests", pending["ID"].tolist(),
                            format_func=lambda i: "#{ID} | {SKU} | {Product} | {Lot} | {Warehouse}".format(
                                **pending[pending["ID"] == i].iloc[0].to_dict()))
-    reason = st.text_input("Rejection reason (sirf reject ke liye)")
+    reason = st.text_input("Rejection reason (required for rejection)")
     a, b = st.columns(2)
     yes = a.button("Approve", type="primary", use_container_width=True, disabled=not picks)
     no = b.button("Reject", use_container_width=True, disabled=not picks)
     if no and not reason.strip():
-        st.error("Rejection reason likhein.")
+        st.error("Enter a rejection reason.")
     elif yes or no:
         done = 0
         for rid in map(int, picks):
@@ -200,5 +201,5 @@ def render(db_path, role, user, warehouse_id, calc_rate):
             except Exception as e:
                 st.error(f"#{rid}: {e}")
         if done == len(picks):
-            st.session_state["pr_msg"] = f"{done} request(s) {'approve' if yes else 'reject'} ho gayin."
+            st.session_state["pr_msg"] = f"{done} request(s) {'approved' if yes else 'rejected'}."
             st.rerun()

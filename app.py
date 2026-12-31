@@ -1628,8 +1628,8 @@ def stock_in_template_bytes():
     ws.title = "Stock Import"
     cols = [
         "Warehouse", "Product_Name", "Product_SKU", "Product_Type", "Unit",
-        "Variant", "Lot_Number", "Quantity", "Rate_Per_Unit", "Date", "Minimum_Stock",
-        "Supplier", "Remarks", "Total_Value"
+        "Variant", "Lot_Number", "Quantity", "Rate_Per_Unit", "Received_Date", "Minimum_Stock",
+        "Supplier", "Remarks", "Total_Value", "Age_Days", "Aging_Bucket"
     ]
     ws.append(cols)
     for cell in ws[1]:
@@ -1639,7 +1639,11 @@ def stock_in_template_bytes():
     ws["I1"].fill = PatternFill("solid", fgColor="0E8A8C")    # rate: you fill this
     ws["N1"].fill = PatternFill("solid", fgColor="667085")    # total value: automatic
     ws.freeze_panes = "A2"
-    ws.auto_filter.ref = "A1:N1"
+    ws.auto_filter.ref = "A1:P1"
+    ws.column_dimensions["O"].width = 16
+    ws.column_dimensions["P"].width = 22
+    for cell in (ws["O1"], ws["P1"]):
+        cell.fill = PatternFill("solid", fgColor="667085")
     widths = [22, 24, 18, 16, 12, 14, 18, 14, 18, 14, 16, 24, 30, 18]
     for letter, width in zip("ABCDEFGHIJKLMN", widths):
         ws.column_dimensions[letter].width = width
@@ -1678,8 +1682,8 @@ def stock_in_template_bytes():
     min_dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0",
                             showErrorMessage=True, errorTitle="Invalid minimum stock",
                             error="Minimum stock must be zero or greater.")
-    date_dv = DataValidation(type="date", operator="greaterThan", formula1="DATE(2000,1,1)",
-                             allow_blank=True, showErrorMessage=True, errorTitle="Invalid date",
+    date_dv = DataValidation(type="date", operator="between", formula1="DATE(2000,1,1)", formula2="TODAY()",
+                             allow_blank=False, showErrorMessage=True, errorTitle="Invalid date",
                              error="Enter a valid date.")
     rate_dv = DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0",
                              allow_blank=True, showErrorMessage=True, errorTitle="Invalid rate",
@@ -1694,12 +1698,14 @@ def stock_in_template_bytes():
         tv = ws.cell(row=r, column=14, value=f'=IF(AND(ISNUMBER(H{r}),ISNUMBER(I{r})),H{r}*I{r},"")')
         tv.number_format = "#,##0"
         tv.font = Font(bold=True, color="667085")
+        ws.cell(r, 15, f'=IF(ISNUMBER(J{r}),MAX(0,TODAY()-J{r}),"")')
+        ws.cell(r, 16, f'=IF(O{r}="","",IF(O{r}<=30,"0-30 days",IF(O{r}<=60,"31-60 days",IF(O{r}<=90,"61-90 days",IF(O{r}<=180,"91-180 days","181+ days")))))')
 
     guide = wb.create_sheet("Instructions")
     instructions = [
         "Enter one row for each Warehouse + Product + Variant + Lot combination.",
         "Product_Name and Product_SKU are both required. If the SKU already exists, its name must match.",
-        "If the Product SKU is new, the app will create the product using Product_Name, Product_Type and Unit.",
+        "New SKUs submitted by warehouse users require Admin approval; Admin imports create products directly.",
         "If the Variant is new for that product, the app will create it automatically.",
         "Supplier is free text. If the supplier is new, the app will create the supplier automatically.",
         "Warehouse must already exist in the app. Warehouse names can be selected from the dropdown.",
@@ -1951,12 +1957,14 @@ def validate_stock_in_df(df, scope_wid=None, is_admin=True):
                 except Exception:
                     problems.append(("Rate_Per_Unit", "Rate is not a valid number."))
 
-            raw_day = str(r["Date"]).strip()
-            day = date.today().isoformat() if not raw_day else raw_day[:10]
+            raw_day = str(r["Received_Date"]).strip()
+            day = raw_day[:10]
             try:
-                datetime.strptime(day, "%Y-%m-%d")
+                parsed_day = date.fromisoformat(day)
+                if parsed_day > date.today():
+                    raise ValueError("Future receipt")
             except ValueError:
-                problems.append(("Date", "Date must be YYYY-MM-DD or blank."))
+                problems.append(("Received_Date", "Enter an actual receipt date (YYYY-MM-DD), not in the future."))
 
             wid = pid = vid = None
             if wh:
@@ -2576,6 +2584,21 @@ def scope_chip(label, value):
 # ---------- Dashboard ----------
 if menu == "Dashboard":
     today = date.today()
+    st.markdown("""<style>
+    .stock-kpi, [data-testid="stMetric"] {animation:none!important; box-shadow:0 2px 8px #14243a12!important;}
+    .stock-kpi:hover, [data-testid="stMetric"]:hover {transform:none!important;}
+    .dashboard-banner {background:linear-gradient(110deg,#14243A,#174E63);color:white;padding:24px 28px;border-radius:16px;margin-bottom:16px;}
+    .dashboard-banner h2 {color:white!important;margin:0;font-size:26px;}
+    .dashboard-banner p {color:#DCEAF1!important;margin:6px 0 0;}
+    </style><div class="dashboard-banner"><h2>Inventory Control Center</h2><p>Stock performance, warehouse operations and inventory aging</p></div>""", unsafe_allow_html=True)
+    _lots_age = lot_stock(None)
+    _receipts_age = cquery("SELECT lot_id, tx_date, quantity FROM stock_transactions WHERE tx_type='IN' AND lot_id IS NOT NULL ORDER BY tx_date DESC, id DESC")
+    _age = aging_report.aging_layers(_lots_age, _receipts_age)
+    with st.container(border=True):
+        st.markdown("**Inventory aging | Stock value (PKR)**")
+        for _col, _bucket in zip(st.columns(5), aging_report.BUCKETS):
+            _col.metric(_bucket, f"{_age.loc[_age['Aging']==_bucket, 'Value (PKR)'].sum():,.0f}")
+
 
     # ---- Alerts strip: always visible at the top of the first page (live from the database) ----
     _ap = monitored(product_wh_stock(None))
@@ -3249,254 +3272,250 @@ elif menu == "Stock Report":
     st.subheader("📊 Stock Report")
     st.caption("Available quantity for every Warehouse + Product + Variant + Lot. Variants and lots are never merged.")
     base = add_lot_status(lot_stock(None))
-    if base.empty:
-        st.info("No lots registered yet. Create a product with its first variant and lot, then record a Stock In.")
+    with st.container(border=True):
+        r1 = st.columns(4)
+        if role == "Admin":
+            f_wh = r1[0].selectbox("Warehouse", ["All Warehouses"] + sorted(base["warehouse"].unique().tolist()), key="sr_wh")
+        else:
+            f_wh = "All Warehouses"
+            r1[0].markdown("<div style='height:1.7rem'></div>" + scope_chip("Warehouse", warehouse_label), unsafe_allow_html=True)
+        f_prod = r1[1].selectbox("Product Name", ["All Products"] + sorted(base["product"].unique().tolist()), key="sr_prod")
+        f_sku = r1[2].selectbox("Product SKU", ["All SKUs"] + sorted(base["sku"].astype(str).unique().tolist()), key="sr_sku")
+        f_type = r1[3].selectbox("Product Type", ["All Types"] + sorted(base["type"].unique().tolist()), key="sr_type")
+        r2 = st.columns(4)
+        f_var = r2[0].selectbox("Variant Number", ["All Variants"] + sorted(base["variant"].astype(str).unique().tolist()), key="sr_var")
+        f_lot = r2[1].selectbox("Lot Number", ["All Lots"] + sorted(base["lot"].astype(str).unique().tolist()), key="sr_lot")
+        f_status = r2[2].selectbox("Stock Status", ["All", "In Stock", "Low Stock", "Out of Stock"], key="sr_status")
+        f_search = r2[3].text_input("Search", placeholder="Product, SKU, variant, lot, warehouse...", key="sr_search")
+        # Keep the useful zero-stock filter; remove manual sort and pagination controls.
+        hide_zero = st.checkbox("Hide zero-stock lots", key="sr_hide0")
+
+    df = base
+    if f_wh != "All Warehouses":
+        df = df[df["warehouse"] == f_wh]
+    if f_prod != "All Products":
+        df = df[df["product"] == f_prod]
+    if f_sku != "All SKUs":
+        df = df[df["sku"].astype(str) == f_sku]
+    if f_type != "All Types":
+        df = df[df["type"] == f_type]
+    if f_var != "All Variants":
+        df = df[df["variant"].astype(str) == f_var]
+    if f_lot != "All Lots":
+        df = df[df["lot"].astype(str) == f_lot]
+    if f_status != "All":
+        df = df[df["status"] == f_status]
+    if hide_zero:
+        df = df[df["qty"] > 0]
+    if f_search.strip():
+        hay = (df["product"].astype(str) + " " + df["sku"].astype(str) + " " + df["warehouse"].astype(str) + " "
+               + df["variant"].astype(str) + " " + df["lot"].astype(str)).str.lower()
+        df = df[hay.str.contains(f_search.strip().lower(), regex=False)]
+
+    disp = df.rename(columns={"product": "Product Name", "sku": "SKU", "warehouse": "Warehouse",
+                              "variant": "Variant Number", "lot": "Lot Number", "qty": "Available Quantity",
+                              "unit": "Unit", "status": "Status"})
+    disp = disp[["Product Name", "SKU", "Warehouse", "Variant Number", "Lot Number",
+                 "Available Quantity", "Unit", "Status"]]
+    # Default report order: Product, Warehouse, Variant, then Lot.
+    disp = disp.sort_values(
+        ["Product Name", "Warehouse", "Variant Number", "Lot Number"],
+        ascending=True,
+        kind="mergesort"
+    )
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Lots shown", f"{len(disp):,}")
+    m2.metric("Total quantity", f"{disp['Available Quantity'].sum():,.0f}")
+    m3.metric("Out-of-stock lots", f"{int((disp['Status'] == 'Out of Stock').sum()):,}")
+
+    if disp.empty:
+        st.info("No lots match the selected filters. You can still import inventory below.")
     else:
-        with st.container(border=True):
-            r1 = st.columns(4)
-            if role == "Admin":
-                f_wh = r1[0].selectbox("Warehouse", ["All Warehouses"] + sorted(base["warehouse"].unique().tolist()), key="sr_wh")
-            else:
-                f_wh = "All Warehouses"
-                r1[0].markdown("<div style='height:1.7rem'></div>" + scope_chip("Warehouse", warehouse_label), unsafe_allow_html=True)
-            f_prod = r1[1].selectbox("Product Name", ["All Products"] + sorted(base["product"].unique().tolist()), key="sr_prod")
-            f_sku = r1[2].selectbox("Product SKU", ["All SKUs"] + sorted(base["sku"].astype(str).unique().tolist()), key="sr_sku")
-            f_type = r1[3].selectbox("Product Type", ["All Types"] + sorted(base["type"].unique().tolist()), key="sr_type")
-            r2 = st.columns(4)
-            f_var = r2[0].selectbox("Variant Number", ["All Variants"] + sorted(base["variant"].astype(str).unique().tolist()), key="sr_var")
-            f_lot = r2[1].selectbox("Lot Number", ["All Lots"] + sorted(base["lot"].astype(str).unique().tolist()), key="sr_lot")
-            f_status = r2[2].selectbox("Stock Status", ["All", "In Stock", "Low Stock", "Out of Stock"], key="sr_status")
-            f_search = r2[3].text_input("Search", placeholder="Product, SKU, variant, lot, warehouse...", key="sr_search")
-            # Keep the useful zero-stock filter; remove manual sort and pagination controls.
-            hide_zero = st.checkbox("Hide zero-stock lots", key="sr_hide0")
+        st.dataframe(style_status(disp), use_container_width=True, hide_index=True)
+    e1, e2, e3 = st.columns([1, 1.15, 1])
+    e1.download_button("Export Excel", excel_bytes(disp), "stock_report.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       use_container_width=True, key="sr_xlsx")
 
-        df = base
-        if f_wh != "All Warehouses":
-            df = df[df["warehouse"] == f_wh]
-        if f_prod != "All Products":
-            df = df[df["product"] == f_prod]
-        if f_sku != "All SKUs":
-            df = df[df["sku"].astype(str) == f_sku]
-        if f_type != "All Types":
-            df = df[df["type"] == f_type]
-        if f_var != "All Variants":
-            df = df[df["variant"].astype(str) == f_var]
-        if f_lot != "All Lots":
-            df = df[df["lot"].astype(str) == f_lot]
-        if f_status != "All":
-            df = df[df["status"] == f_status]
-        if hide_zero:
-            df = df[df["qty"] > 0]
-        if f_search.strip():
-            hay = (df["product"].astype(str) + " " + df["sku"].astype(str) + " " + df["warehouse"].astype(str) + " "
-                   + df["variant"].astype(str) + " " + df["lot"].astype(str)).str.lower()
-            df = df[hay.str.contains(f_search.strip().lower(), regex=False)]
-
-        disp = df.rename(columns={"product": "Product Name", "sku": "SKU", "warehouse": "Warehouse",
-                                  "variant": "Variant Number", "lot": "Lot Number", "qty": "Available Quantity",
-                                  "unit": "Unit", "status": "Status"})
-        disp = disp[["Product Name", "SKU", "Warehouse", "Variant Number", "Lot Number",
-                     "Available Quantity", "Unit", "Status"]]
-        # Default report order: Product, Warehouse, Variant, then Lot.
-        disp = disp.sort_values(
-            ["Product Name", "Warehouse", "Variant Number", "Lot Number"],
-            ascending=True,
-            kind="mergesort"
+    # Simple bulk import for the stock already physically present in the warehouse.
+    with e2.popover("Import Excel", use_container_width=True):
+        st.caption(
+            "Upload your warehouse stock list. New Product SKUs, Product Names, Variants and Suppliers "
+            "will be created automatically if they do not already exist."
+        )
+        st.download_button(
+            "Download Stock Excel Template",
+            stock_in_template_bytes(),
+            "stock_import_template_v3.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key="sr_stock_template"
+        )
+        st.divider()
+        imported_stock_file = st.file_uploader(
+            "Choose your Stock Excel file",
+            type=["xlsx"],
+            key="sr_import_file",
+            help="Fill all required columns. New products, variants and suppliers are allowed."
         )
 
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Lots shown", f"{len(disp):,}")
-        m2.metric("Total quantity", f"{disp['Available Quantity'].sum():,.0f}")
-        m3.metric("Out-of-stock lots", f"{int((disp['Status'] == 'Out of Stock').sum()):,}")
+    printable = print_html("Stock Report", disp, f"{len(disp):,} lot(s).")
+    e3.download_button("Download printable report", printable.encode("utf-8"), "stock_report_print.html",
+                       "text/html", use_container_width=True, key="sr_print_dl")
 
-        if disp.empty:
-            st.info("No lots match the selected filters.")
-        else:
-            st.dataframe(style_status(disp), use_container_width=True, hide_index=True,
-                         column_config={"Available Quantity": st.column_config.NumberColumn(format="%.2f")})
-            st.caption(f"Showing all {len(disp):,} rows matching the selected filters.")
-
-            e1, e2, e3 = st.columns([1, 1.15, 1])
-            e1.download_button("Export Excel", excel_bytes(disp), "stock_report.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                               use_container_width=True, key="sr_xlsx")
-
-            # Simple bulk import for the stock already physically present in the warehouse.
-            with e2.popover("Import Excel", use_container_width=True):
-                st.caption(
-                    "Upload your warehouse stock list. New Product SKUs, Product Names, Variants and Suppliers "
-                    "will be created automatically if they do not already exist."
+    if imported_stock_file is not None:
+        try:
+            import_df = pd.read_excel(imported_stock_file, dtype=str).fillna("")
+            if "Received_Date" not in import_df and "Date" in import_df:
+                import_df = import_df.rename(columns={"Date": "Received_Date"})
+            import_required = [
+                "Warehouse", "Product_Name", "Product_SKU", "Product_Type", "Unit",
+                "Variant", "Lot_Number", "Quantity", "Received_Date", "Minimum_Stock",
+                "Supplier", "Remarks"
+            ]
+            if "Rate_Per_Unit" not in import_df.columns:      # older template without a rate column
+                import_df["Rate_Per_Unit"] = ""
+            missing = sorted(set(import_required) - set(import_df.columns))
+            if missing:
+                st.error(
+                    "Your Excel file is missing these required columns: "
+                    + ", ".join(missing)
+                    + ". Download the Stock Excel Template above and use that format."
                 )
-                st.download_button(
-                    "Download Stock Excel Template",
-                    stock_in_template_bytes(),
-                    "stock_import_template_v2.xlsx",
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                    key="sr_stock_template"
+            else:
+                import_df = import_df[import_required + ["Rate_Per_Unit"]]
+                import_df = import_df[import_df["Product_SKU"].str.strip() != ""]
+                import_rows, import_errors, import_warnings = validate_stock_in_df(
+                    import_df, scope_wid=assigned_warehouse, is_admin=(role == "Admin")
                 )
-                st.divider()
-                imported_stock_file = st.file_uploader(
-                    "Choose your Stock Excel file",
-                    type=["xlsx"],
-                    key="sr_import_file",
-                    help="Fill all required columns. New products, variants and suppliers are allowed."
-                )
-
-            printable = print_html("Stock Report", disp, f"{len(disp):,} lot(s).")
-            e3.download_button("Download printable report", printable.encode("utf-8"), "stock_report_print.html",
-                               "text/html", use_container_width=True, key="sr_print_dl")
-
-            if imported_stock_file is not None:
-                try:
-                    import_df = pd.read_excel(imported_stock_file, dtype=str).fillna("")
-                    import_required = [
-                        "Warehouse", "Product_Name", "Product_SKU", "Product_Type", "Unit",
-                        "Variant", "Lot_Number", "Quantity", "Date", "Minimum_Stock",
-                        "Supplier", "Remarks"
-                    ]
-                    if "Rate_Per_Unit" not in import_df.columns:      # older template without a rate column
-                        import_df["Rate_Per_Unit"] = ""
-                    missing = sorted(set(import_required) - set(import_df.columns))
-                    if missing:
-                        st.error(
-                            "Your Excel file is missing these required columns: "
-                            + ", ".join(missing)
-                            + ". Download the Stock Excel Template above and use that format."
+                st.markdown("#### Import Preview")
+                st.dataframe(import_df.head(50), hide_index=True, use_container_width=True)
+                ic1, ic2, ic3, ic4 = st.columns(4)
+                ic1.metric("Rows in file", len(import_df))
+                ic2.metric("Valid rows", len(import_rows))
+                ic3.metric("Errors", len(import_errors))
+                ic4.metric("Value of this import",
+                           f"PKR {sum(x['qty'] * x['rate'] for x in import_rows if x.get('rate')):,.0f}")
+                if import_errors:
+                    st.error("Import blocked. Fix all errors; no stock has been saved.")
+                    st.dataframe(pd.DataFrame(import_errors), hide_index=True, use_container_width=True)
+                else:
+                    if role != "Admin":
+                        new_rows = [x for x in import_rows if x["pid"] is None]
+                        if new_rows:
+                            product_requests.send_rows_button(DB, new_rows, st.session_state.username)
+                            import_rows = [x for x in import_rows if x["pid"] is not None]
+                            st.info("Only existing product rows can be imported directly. New products require Admin approval.")
+                    proceed = True
+                    if import_warnings:
+                        st.warning("Possible duplicate stock rows found. Review before importing.")
+                        st.dataframe(pd.DataFrame(import_warnings), hide_index=True, use_container_width=True)
+                        proceed = st.checkbox(
+                            "I checked the duplicate warnings and still want to continue",
+                            key="sr_import_stockin_dups"
                         )
-                    else:
-                        import_df = import_df[import_required + ["Rate_Per_Unit"]]
-                        import_df = import_df[import_df["Product_SKU"].str.strip() != ""]
-                        import_rows, import_errors, import_warnings = validate_stock_in_df(
-                            import_df, scope_wid=assigned_warehouse, is_admin=(role == "Admin")
-                        )
-                        st.markdown("#### Import Preview")
-                        st.dataframe(import_df.head(50), hide_index=True, use_container_width=True)
-                        ic1, ic2, ic3, ic4 = st.columns(4)
-                        ic1.metric("Rows in file", len(import_df))
-                        ic2.metric("Valid rows", len(import_rows))
-                        ic3.metric("Errors", len(import_errors))
-                        ic4.metric("Value of this import",
-                                   f"PKR {sum(x['qty'] * x['rate'] for x in import_rows if x.get('rate')):,.0f}")
-                        if import_errors:
-                            st.error("Import blocked. Fix all errors; no stock has been saved.")
-                            st.dataframe(pd.DataFrame(import_errors), hide_index=True, use_container_width=True)
-                        else:
-                            if role != "Admin":
-                                new_rows = [x for x in import_rows if x["pid"] is None]
-                                if new_rows:
-                                    product_requests.send_rows_button(DB, new_rows, st.session_state.username)
-                                    import_rows = [x for x in import_rows if x["pid"] is not None]
-                                    st.info("Only existing product rows can be imported directly. New products require Admin approval.")
-                            proceed = True
-                            if import_warnings:
-                                st.warning("Possible duplicate stock rows found. Review before importing.")
-                                st.dataframe(pd.DataFrame(import_warnings), hide_index=True, use_container_width=True)
-                                proceed = st.checkbox(
-                                    "I checked the duplicate warnings and still want to continue",
-                                    key="sr_import_stockin_dups"
-                                )
-                            st.info(
-                                "On confirmation, quantities will be added to the selected warehouse lots. "
-                                "Supplier and Date will be saved in Stock History, and Minimum Stock will "
-                                "be updated for each product. Where a Rate_Per_Unit is given, the product's "
-                                "rate is updated (weighted average) so Stock Value stays correct."
-                            )
-                            if st.button(
-                                f"Confirm Import: {len(import_rows)} rows",
-                                disabled=(not import_rows or not proceed),
-                                key="sr_confirm_stockin_import",
-                                type="primary"
-                            ):
-                                db = conn()
-                                try:
-                                    db.execute("BEGIN IMMEDIATE")
-                                    # Create missing products, variants and suppliers automatically.
-                                    created_products = {}
-                                    created_variants = {}
-                                    for item in import_rows:
-                                        if item["sku"].casefold() in created_products:
-                                            item["pid"] = created_products[item["sku"].casefold()]
-                                        elif item["pid"] is None:
-                                            cur = db.execute(
-                                                """INSERT INTO products
-                                                   (name,sku,product_type,unit,min_stock,unit_cost,active)
-                                                   VALUES (?,?,?,?,?,0,1)""",
-                                                (item["name"], item["sku"], item["ptype"],
-                                                 item["unit"], item["min_stock"])
-                                            )
-                                            item["pid"] = int(cur.lastrowid)
-                                            created_products[item["sku"].casefold()] = item["pid"]
-                                        else:
-                                            db.execute(
-                                                "UPDATE products SET min_stock=? WHERE id=?",
-                                                (item["min_stock"], item["pid"])
-                                            )
-                                            created_products[item["sku"].casefold()] = item["pid"]
-
-                                        db.execute(
-                                            """INSERT OR IGNORE INTO warehouse_products
-                                               (warehouse_id,product_id,active) VALUES (?,?,1)""",
-                                            (item["wid"], item["pid"])
-                                        )
-
-                                        variant_key = (item["sku"].casefold(), item["variant"].casefold())
-                                        if variant_key in created_variants:
-                                            item["vid"] = created_variants[variant_key]
-                                        elif item["vid"] is None:
-                                            cur = db.execute(
-                                                "INSERT INTO product_variants(product_id,variant_code) VALUES (?,?)",
-                                                (item["pid"], item["variant"])
-                                            )
-                                            item["vid"] = int(cur.lastrowid)
-                                            created_variants[variant_key] = item["vid"]
-                                        else:
-                                            created_variants[variant_key] = item["vid"]
-
-                                        supplier_row = db.execute(
-                                            "SELECT id FROM suppliers WHERE name=? COLLATE NOCASE AND active=1",
-                                            (item["supplier"],)
-                                        ).fetchone()
-                                        if supplier_row is None:
-                                            db.execute(
-                                                "INSERT INTO suppliers(name,active) VALUES (?,1)",
-                                                (item["supplier"],)
-                                            )
-
-                                    for item in import_rows:
-                                        if item.get("rate"):
-                                            db.execute("UPDATE products SET unit_cost=? WHERE id=?",
-                                                       (calc_wavg_rate(db, item["pid"], item["qty"], item["rate"]), item["pid"]))
-                                        lot_id = inv._get_or_create_lot(
-                                            db, item["wid"], item["pid"], item["vid"], item["lot"]
-                                        )
-                                        inv._post(
-                                            db, item["wid"], item["pid"], item["vid"], lot_id, "IN",
-                                            item["qty"], item["unit"], item["supplier"], item["lot"],
-                                            "Initial Stock Excel Import" + (
-                                                f" | {item['remarks']}" if item["remarks"] else ""
-                                            ),
-                                            item["day"]
-                                        )
-                                        inv._audit(
-                                            db, st.session_state.username, "Excel Initial Stock Import",
-                                            f"Row {item['row']}; {item['sku']}/{item['variant']}/{item['lot']}; "
-                                            f"Qty {item['qty']:g}; Rate {item['rate'] or 0:g}; Min {item['min_stock']:g}; Supplier {item['supplier']}"
-                                        )
-                                    db.commit()
-                                    flash_rerun(
-                                        f"Successfully imported {len(import_rows)} stock rows."
+                    st.info(
+                        "On confirmation, quantities will be added to the selected warehouse lots. "
+                        "Supplier and Date will be saved in Stock History, and Minimum Stock will "
+                        "be updated for each product. Where a Rate_Per_Unit is given, the product's "
+                        "rate is updated (weighted average) so Stock Value stays correct."
+                    )
+                    if st.button(
+                        f"Confirm Import: {len(import_rows)} rows",
+                        disabled=(not import_rows or not proceed),
+                        key="sr_confirm_stockin_import",
+                        type="primary"
+                    ):
+                        db = conn()
+                        try:
+                            db.execute("BEGIN IMMEDIATE")
+                            # Create missing products, variants and suppliers automatically.
+                            created_products = {}
+                            created_variants = {}
+                            for item in import_rows:
+                                if item["sku"].casefold() in created_products:
+                                    item["pid"] = created_products[item["sku"].casefold()]
+                                elif item["pid"] is None:
+                                    cur = db.execute(
+                                        """INSERT INTO products
+                                           (name,sku,product_type,unit,min_stock,unit_cost,active)
+                                           VALUES (?,?,?,?,?,0,1)""",
+                                        (item["name"], item["sku"], item["ptype"],
+                                         item["unit"], item["min_stock"])
                                     )
-                                except Exception as ex:
-                                    db.rollback()
-                                    st.error(f"Import cancelled; no rows saved: {ex}")
-                                finally:
-                                    db.close()
-                except Exception as ex:
-                    st.error(f"Could not read Excel file: {ex}")
+                                    item["pid"] = int(cur.lastrowid)
+                                    created_products[item["sku"].casefold()] = item["pid"]
+                                else:
+                                    db.execute(
+                                        "UPDATE products SET min_stock=? WHERE id=?",
+                                        (item["min_stock"], item["pid"])
+                                    )
+                                    created_products[item["sku"].casefold()] = item["pid"]
 
-            with st.expander("Print preview"):
-                components.html(printable, height=520, scrolling=True)
+                                db.execute(
+                                    """INSERT OR IGNORE INTO warehouse_products
+                                       (warehouse_id,product_id,active) VALUES (?,?,1)""",
+                                    (item["wid"], item["pid"])
+                                )
+
+                                variant_key = (item["sku"].casefold(), item["variant"].casefold())
+                                if variant_key in created_variants:
+                                    item["vid"] = created_variants[variant_key]
+                                elif item["vid"] is None:
+                                    cur = db.execute(
+                                        "INSERT INTO product_variants(product_id,variant_code) VALUES (?,?)",
+                                        (item["pid"], item["variant"])
+                                    )
+                                    item["vid"] = int(cur.lastrowid)
+                                    created_variants[variant_key] = item["vid"]
+                                else:
+                                    created_variants[variant_key] = item["vid"]
+
+                                supplier_row = db.execute(
+                                    "SELECT id FROM suppliers WHERE name=? COLLATE NOCASE AND active=1",
+                                    (item["supplier"],)
+                                ).fetchone()
+                                if supplier_row is None:
+                                    db.execute(
+                                        "INSERT INTO suppliers(name,active) VALUES (?,1)",
+                                        (item["supplier"],)
+                                    )
+
+                            for item in import_rows:
+                                if item.get("rate"):
+                                    db.execute("UPDATE products SET unit_cost=? WHERE id=?",
+                                               (calc_wavg_rate(db, item["pid"], item["qty"], item["rate"]), item["pid"]))
+                                lot_id = inv._get_or_create_lot(
+                                    db, item["wid"], item["pid"], item["vid"], item["lot"]
+                                )
+                                inv._post(
+                                    db, item["wid"], item["pid"], item["vid"], lot_id, "IN",
+                                    item["qty"], item["unit"], item["supplier"], item["lot"],
+                                    "Initial Stock Excel Import" + (
+                                        f" | {item['remarks']}" if item["remarks"] else ""
+                                    ),
+                                    item["day"]
+                                )
+                                inv._audit(
+                                    db, st.session_state.username, "Excel Initial Stock Import",
+                                    f"Row {item['row']}; {item['sku']}/{item['variant']}/{item['lot']}; "
+                                    f"Qty {item['qty']:g}; Rate {item['rate'] or 0:g}; Min {item['min_stock']:g}; Supplier {item['supplier']}"
+                                )
+                            db.commit()
+                            flash_rerun(
+                                f"Successfully imported {len(import_rows)} stock rows."
+                            )
+                        except Exception as ex:
+                            db.rollback()
+                            st.error(f"Import cancelled; no rows saved: {ex}")
+                        finally:
+                            db.close()
+        except Exception as ex:
+            st.error(f"Could not read Excel file: {ex}")
+
+    with st.expander("Print preview"):
+        components.html(printable, height=520, scrolling=True)
 
 
 # ---------- Alerts ----------
