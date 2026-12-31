@@ -139,7 +139,7 @@ def render(db_path, role, user, warehouse_id, calc_rate):
             name = a.text_input("Product Name *")
             sku = b.text_input("Product SKU *")
             c, d, e = st.columns(3)
-            ptype = c.selectbox("Product Type", ["IMPORT", "TOOLING", "LOCAL"])
+            ptype = c.selectbox("Product Type", ["IMPORT", "TOLLING", "LOCAL"])
             unit = d.selectbox("Unit", ["PCS", "KG", "BOX", "SET", "METER", "OTHER"])
             minimum = e.number_input("Minimum Stock", min_value=0, step=1)
             f, g = st.columns(2)
