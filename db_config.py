@@ -3,6 +3,7 @@ import os
 import re
 import psycopg
 from psycopg import ClientCursor
+from psycopg_pool import ConnectionPool
 import streamlit as st
 
 IntegrityError = psycopg.IntegrityError
@@ -54,7 +55,8 @@ class Cursor:
         if m:
             self.raw.execute('SELECT ordinal_position,column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=%s ORDER BY ordinal_position', (m[1],))
             return self
-        self.connection.lock()
+        if not re.match(r"SELECT\b", s, re.I):
+            self.connection.lock()
         s = translate(s)
         m = re.match(r'INSERT INTO\s+(\w+)', s, re.I)
         returning = bool(m and m[1].lower() != 'warehouse_products' and 'RETURNING' not in s.upper())
@@ -76,9 +78,18 @@ class Cursor:
     def __iter__(self): return iter(self.fetchall())
     def close(self): self.raw.close()
 
+@st.cache_resource(show_spinner=False)
+def _pool(url):
+    return ConnectionPool(conninfo=url, min_size=0, max_size=5, timeout=25,
+        kwargs=dict(cursor_factory=ClientCursor, connect_timeout=15, sslmode='require',
+                    options="-c lock_timeout=15000 -c statement_timeout=60000"),
+        check=ConnectionPool.check_connection, open=True)
+
 class Connection:
     def __init__(self, url):
-        self.raw = psycopg.connect(url, cursor_factory=ClientCursor, connect_timeout=15, sslmode='require', options="-c lock_timeout=15000 -c statement_timeout=60000")
+        self.pool = _pool(url)
+        self.raw = self.pool.getconn()
+        self.closed = False
         self.row_factory = None
         self.locked = False
     def lock(self):
@@ -89,7 +100,10 @@ class Connection:
     def execute(self, sql, params=()): return self.cursor().execute(sql, params)
     def commit(self): self.raw.commit(); self.locked = False
     def rollback(self): self.raw.rollback(); self.locked = False
-    def close(self): self.raw.close()
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.pool.putconn(self.raw)
     def __enter__(self): return self
     def __exit__(self, typ, val, tb):
         if typ: self.rollback()

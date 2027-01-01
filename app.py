@@ -1037,14 +1037,21 @@ def init_db():
     c.commit()
     c.close()
 
-init_db()
-inv.schema(DB)
+@st.cache_resource(show_spinner=False)
+def initialize_database():
+    init_db()
+    inv.schema(DB)
+    c = conn()
+    try:
+        c.execute("CREATE INDEX IF NOT EXISTS ix_tx_wh_product ON stock_transactions(warehouse_id, product_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_tx_product ON stock_transactions(product_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_tx_date ON stock_transactions(tx_date)")
+        c.commit()
+        return c.execute("SELECT COUNT(*) FROM stock_transactions WHERE lot_id IS NULL").fetchone()[0]
+    finally:
+        c.close()
 
-# Prevent accidental reuse of legacy product-level movements without lot IDs.
-# Fresh, supplied database has no such movements.
-_legacy = sqlite3.connect(DB)
-_legacy_count = _legacy.execute("SELECT COUNT(*) FROM stock_transactions WHERE lot_id IS NULL").fetchone()[0]
-_legacy.close()
+_legacy_count = initialize_database()
 if _legacy_count:
     st.error("This database contains old product-level stock movements without variant/lot IDs. Use the supplied fresh stock_management.db; keep your original as backup. No data has been deleted.")
     st.stop()

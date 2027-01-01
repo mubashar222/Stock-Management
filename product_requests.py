@@ -11,17 +11,25 @@ FIELDS = ["name", "sku", "ptype", "unit", "min_stock", "rate", "variant", "lot",
           "wid", "qty", "supplier", "day", "remarks"]
 
 
-def _connect(db_path):
+@st.cache_resource(show_spinner=False)
+def _ensure_schema(db_path):
     c = sqlite3.connect(db_path)
-    c.execute("""CREATE TABLE IF NOT EXISTS product_requests (
+    try:
+        c.execute("""CREATE TABLE IF NOT EXISTS product_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT, sku TEXT, ptype TEXT, unit TEXT, min_stock REAL, rate REAL,
         variant TEXT, lot TEXT, wid INTEGER, qty REAL, supplier TEXT, day TEXT, remarks TEXT,
         status TEXT NOT NULL DEFAULT 'PENDING', requested_by TEXT,
         requested_at TEXT DEFAULT (datetime('now','localtime')),
         reviewed_by TEXT, reviewed_at TEXT, reason TEXT)""")
-    c.commit()
-    return c
+        c.commit()
+        return True
+    finally:
+        c.close()
+
+def _connect(db_path):
+    _ensure_schema(db_path)
+    return sqlite3.connect(db_path)
 
 
 def submit(db_path, items, user):
