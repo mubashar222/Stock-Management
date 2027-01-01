@@ -1,5 +1,5 @@
 
-import sqlite3
+import db_config as sqlite3
 import os
 from pathlib import Path
 import inventory_core as inv
@@ -1052,9 +1052,10 @@ if _legacy_count:
 # ---------- Helpers ----------
 def query(sql, params=(), fetch=True):
     c = conn()
-    df = pd.read_sql_query(sql, c, params=params) if fetch else None
-    c.close()
-    return df
+    try:
+        return pd.read_sql_query(sql, c, params=params) if fetch else None
+    finally:
+        c.close()
 
 def _db_stamp():
     """Changes whenever the database file is written (by this app or by inventory_core)."""
@@ -1076,16 +1077,17 @@ def _cached_query(sql, params, stamp):
         c.close()
 
 def cquery(sql, params=()):
-    """Read-only query that is reused between reruns until the database file changes.
-    Makes filter changes on the dashboard instant; results are always fresh after any write."""
-    return _cached_query(sql, tuple(params), _db_stamp())
+    return query(sql, params)
+
 
 def execute(sql, params=()):
     c = conn()
-    cur = c.cursor()
-    cur.execute(sql, params)
-    c.commit()
-    c.close()
+    try:
+        cur = c.execute(sql, params)
+        c.commit()
+        return cur.rowcount
+    finally:
+        c.close()
 
 
 def reference_exists(reference_no):
@@ -1117,7 +1119,7 @@ def stock_summary(warehouse_id=None):
     return query(f"""
         SELECT p.product_type, ROUND(COALESCE(SUM(
             CASE WHEN st.tx_type='IN' THEN st.quantity ELSE -st.quantity END
-        ),0),0) AS qty
+        ),0)::numeric,0) AS qty
         FROM products p
         LEFT JOIN stock_transactions st ON st.product_id=p.id {where}
         WHERE p.active=1
@@ -1250,7 +1252,7 @@ def lot_stock(warehouse_id=None):
         JOIN product_variants v ON v.id=l.variant_id
         LEFT JOIN stock_transactions t ON t.lot_id=l.id
         WHERE p.active=1 {where}
-        GROUP BY l.id
+        GROUP BY l.id, w.id, v.id, p.id
         ORDER BY w.name, p.name, v.variant_code, l.lot_number
     """, [wid] if wid is not None else ())
     df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0.0).astype(float)
@@ -2233,13 +2235,16 @@ if not st.session_state.logged_in:
         if user_count == 0:
             st.info("Initial setup: create your first Admin account. The old default login accounts are not used.")
             with st.form("first_admin_setup"):
+                setup_code = st.text_input("Setup Key", type="password")
                 first_username = st.text_input("New Admin Username")
                 first_password = st.text_input("New Admin Password", type="password")
                 first_confirm = st.text_input("Confirm Password", type="password")
                 create_first_admin = st.form_submit_button("Create Admin Account", use_container_width=True)
             if create_first_admin:
                 clean_first_username = first_username.strip()
-                if not clean_first_username or not first_password:
+                if not secrets.compare_digest(setup_code, str(st.secrets.get("ADMIN_SETUP_KEY", ""))) or not setup_code:
+                    st.error("Invalid setup key. Configure ADMIN_SETUP_KEY in Streamlit Secrets.")
+                elif not clean_first_username or not first_password:
                     st.error("Username and password are required.")
                 elif clean_first_username.lower() in ("admin", "lahore"):
                     st.error("Choose a new username, not one of the old default usernames.")
@@ -2249,8 +2254,11 @@ if not st.session_state.logged_in:
                     st.error("Passwords do not match.")
                 else:
                     try:
-                        execute("INSERT INTO users(username,password,role,warehouse_id,active) VALUES (?,?,?,?,1)",
+                        created = execute("INSERT INTO users(username,password,role,warehouse_id,active) SELECT ?,?,?,?,1 WHERE NOT EXISTS (SELECT 1 FROM users)",
                                 (clean_first_username, hash_password(first_password), "Admin", None))
+                        if not created:
+                            st.error("Setup already completed. Please sign in.")
+                            st.stop()
                         st.session_state.logged_in = True
                         st.session_state.username = clean_first_username
                         st.session_state.role = "Admin"
@@ -4708,7 +4716,7 @@ elif menu=='Products':
                     COALESCE(SUM(CASE WHEN t.tx_type='IN' THEN t.quantity WHEN t.tx_type='OUT' THEN -t.quantity ELSE 0 END),0) Stock
                     FROM inventory_lots l JOIN warehouses w ON w.id=l.warehouse_id
                     JOIN product_variants v ON v.id=l.variant_id LEFT JOIN stock_transactions t ON t.lot_id=l.id
-                    WHERE l.product_id=? GROUP BY l.id ORDER BY w.name,v.variant_code,l.lot_number""",(pid,))
+                    WHERE l.product_id=? GROUP BY l.id, w.id, v.id ORDER BY w.name,v.variant_code,l.lot_number""",(pid,))
                 if summary.empty: st.caption('No lots registered yet. Add a lot below or during Stock In.')
                 else: st.dataframe(summary,hide_index=True,use_container_width=True)
             with variants_tab:
@@ -4750,7 +4758,7 @@ elif menu=='Products':
                     COALESCE(SUM(CASE WHEN t.tx_type='IN' THEN t.quantity WHEN t.tx_type='OUT' THEN -t.quantity ELSE 0 END),0) Stock
                     FROM inventory_lots l JOIN warehouses w ON w.id=l.warehouse_id JOIN product_variants v ON v.id=l.variant_id
                     LEFT JOIN stock_transactions t ON t.lot_id=l.id WHERE l.product_id=?
-                    GROUP BY l.id ORDER BY w.name,v.variant_code,l.lot_number""",(pid,))
+                    GROUP BY l.id, w.id, v.id ORDER BY w.name,v.variant_code,l.lot_number""",(pid,))
                 if not lot_list.empty:
                     st.markdown('#### Registered Lots (including zero stock)')
                     st.dataframe(lot_list,hide_index=True,use_container_width=True)

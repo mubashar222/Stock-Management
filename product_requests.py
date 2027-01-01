@@ -1,5 +1,5 @@
 """Warehouse User ke naye products: pehle PENDING, Admin approve kare to hi save hon."""
-import sqlite3
+import db_config as sqlite3
 from datetime import date
 
 import pandas as pd
@@ -20,6 +20,7 @@ def _connect(db_path):
         status TEXT NOT NULL DEFAULT 'PENDING', requested_by TEXT,
         requested_at TEXT DEFAULT (datetime('now','localtime')),
         reviewed_by TEXT, reviewed_at TEXT, reason TEXT)""")
+    c.commit()
     return c
 
 

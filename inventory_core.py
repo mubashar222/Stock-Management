@@ -4,7 +4,7 @@ A balance belongs to exactly one (warehouse, product, variant, lot) tuple.
 Pending transfers never post stock. All writes use BEGIN IMMEDIATE to re-check
 balances under the SQLite writer lock.
 """
-import sqlite3
+import db_config as sqlite3
 from datetime import date
 
 
@@ -51,6 +51,8 @@ def schema(path):
             for col, typ in columns:
                 if col not in existing:
                     c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {typ}')
+        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_variant_ci ON product_variants(product_id, lower(variant_code))')
+        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_lot_ci ON inventory_lots(warehouse_id, variant_id, lower(lot_number))')
         c.execute('CREATE INDEX IF NOT EXISTS ix_tx_lot ON stock_transactions(lot_id,warehouse_id,tx_type)')
         c.execute('CREATE INDEX IF NOT EXISTS ix_lot_product ON inventory_lots(warehouse_id,product_id,variant_id)')
         c.execute('CREATE INDEX IF NOT EXISTS ix_transfer_status ON stock_transfers(status,from_warehouse_id)')
